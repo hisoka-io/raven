@@ -7,6 +7,9 @@ name: Howl e2e
 #
 # Not on push: the proofs are real, so a run takes tens of minutes. Nightly runs the default suites;
 # a manual run can pick suites, e.g. `full:1` for the long run with outsider load and a 70,000-leaf pool.
+#
+# Beside it, the same SDK in headless Chromium, as a bundled page and as an unpacked MV3 extension,
+# against a node following a local chain: adapters/howl-node/sdk/scripts/browser-smoke.sh.
 on:
   schedule:
     # after the main nightly at 03:00
@@ -117,5 +120,77 @@ jobs:
           path: |
             e2e-out/
             !e2e-out/**/node-data/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  browser-smoke:
+    name: Howl SDK in a browser page and an MV3 extension (Playwright Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: read the pinned Howl commit
+        id: pin
+        run: echo "rev=$(tr -d '[:space:]' < adapters/howl-node/e2e/darkpool.rev)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: hisoka-io/darkpool
+          ref: ${{ steps.pin.outputs.rev }}
+          path: darkpool
+          persist-credentials: false
+      # The local chain and Howl's contracts as the e2e job sets them up.
+      - uses: ./darkpool/.github/actions/setup-nargo
+      - name: install native bb 5.0.0
+        timeout-minutes: 10
+        run: |
+          curl -L https://raw.githubusercontent.com/AztecProtocol/aztec-packages/master/barretenberg/bbup/install | bash
+          export PATH="$HOME/.bb:$PATH"
+          bbup -v 5.0.0
+          echo "$HOME/.bb" >> "$GITHUB_PATH"
+          "$HOME/.bb/bb" --version | grep -q '5.0.0'
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.3.2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.24.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.17.1"
+          cache: pnpm
+          cache-dependency-path: |
+            darkpool/pnpm-lock.yaml
+            adapters/howl-node/sdk/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            adapters/howl-node
+            adapters/howl-node/client-wasm
+      - name: install wasm-pack
+        timeout-minutes: 5
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - name: install the SDK's dependencies
+        working-directory: adapters/howl-node/sdk
+        run: pnpm install --frozen-lockfile
+      # the Chromium build the SDK's locked Playwright drives
+      - name: install Playwright Chromium
+        working-directory: adapters/howl-node/sdk
+        timeout-minutes: 10
+        run: pnpm exec playwright install --with-deps chromium
+      # The script builds what it serves (node, wasm, SDK, page, extension), so a local run and
+      # this job run the same steps.
+      - name: browser and MV3 smoke
+        run: adapters/howl-node/sdk/scripts/browser-smoke.sh darkpool smoke-out
+      - name: keep the smoke logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: howl-browser-smoke-${{ github.run_id }}
+          path: smoke-out/
           retention-days: 14
           if-no-files-found: ignore
