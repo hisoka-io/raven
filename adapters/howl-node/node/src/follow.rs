@@ -20,18 +20,16 @@
 //! count is not read: that needs the state of an old block, which a pruned endpoint no longer has.
 //! Every leaf must still follow the table's last and every root the pool saved must be the table's
 //! at its count, and the first walked step checks the total count, so a deep range that dropped
-//! leaves is refused when the next leaf, root or that count arrives. Until then the table serves
-//! fewer leaves than the chain holds at the block it names: a load-balanced endpoint whose logs
-//! come from a replica more than the walk depth behind can cause that. A saved root the table
-//! cannot reproduce, one over fewer leaves than the table holds, or a leaf numbered below the
-//! table's next, means the table's rows are not the chain's even where the hashes agree, and the
-//! table goes back one more mark; so does a count below the table's refused twice at the same
-//! block. A leaf the logs skip, shown by the next leaf, or by a root over it or the count refused
-//! twice at the same block, sends the table back to the newest mark below that leaf, which is
-//! before the leaf's block, and the next read runs through the block that showed the gap. Met again
-//! from there, the gap is in the chain's logs (an event this build cannot read): the step fails
-//! with [`FollowError::Gap`] naming the leaf, the table stays before its block, and every later
-//! step reads it again, so the table follows on once the logs give the leaf.
+//! leaves is refused when the next leaf, root or that count arrives, and the table reads that range
+//! again. A saved root the table cannot reproduce, one over fewer leaves than the table holds, or a
+//! leaf numbered below the table's next, means the table's rows are not the chain's even where the
+//! hashes agree, and the table goes back one more mark; so does a count below the table's refused
+//! twice at the same block. A leaf the logs skip, shown by the next leaf, or by a root over it or
+//! the count refused twice at the same block, sends the table back to the newest mark below that
+//! leaf, which is before the leaf's block, and the next read runs through the block that showed the
+//! gap. Met again from there, the gap is in the chain's logs (an event this build cannot read): the
+//! step fails with [`FollowError::Gap`] naming the leaf, the table stays before its block, and
+//! every later step reads it again, so the table follows on once the logs give the leaf.
 //!
 //! A read covers as many blocks as fitted one batch of [`MAX_BATCH_ROWS`] leaves last time,
 //! doubling while it holds less than half of one, and is cut at the last block that fits before
@@ -61,10 +59,7 @@ pub enum FollowError {
     /// The logs read did not index.
     #[error(transparent)]
     Index(#[from] IndexError),
-    /// Read from a point before leaf `leaf`'s block, the pool's logs through block `through`
-    /// still lack the leaf, though the chain holds more leaves by then: an event this build
-    /// cannot read, or a log source that drops it. The table stays before the leaf's block, and
-    /// each step reads again from there, so it follows on once the logs give the leaf.
+    /// A leaf the pool's logs skip, met again from before its block (see the module docs).
     #[error(
         "the pool's logs through block {through} lack leaf {leaf}, read from before its block"
     )]
@@ -653,10 +648,7 @@ impl<C: Chain> Follower<C> {
         })
     }
 
-    /// A read that skipped leaf `missing.leaf`. The table goes back to the newest mark below the
-    /// leaf, which is before the leaf's block, unless it already stands there, and the next read
-    /// from there runs through `missing.through`. A gap seen again after that is the chain's
-    /// logs': the step fails naming it, with the table before the leaf's block.
+    /// A read that skipped leaf `missing.leaf`: the gap handling of the module docs.
     async fn missing(&mut self, missing: Missing) -> Result<Step, FollowError> {
         let again = self.gap.is_some_and(|gap| gap.leaf == missing.leaf);
         let mut rewound = None;

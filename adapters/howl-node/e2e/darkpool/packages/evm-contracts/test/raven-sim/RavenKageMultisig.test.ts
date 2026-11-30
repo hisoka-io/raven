@@ -8,8 +8,8 @@
 // to a count from its own index, refuses an order whose hint disagrees, builds its own path at that
 // count, and settles through KageSettlement with an EIP-712 approval from its registered signer.
 //
-// The pool saves roots lazily, so before a path is taken the harness saves one with `checkpoint()`,
-// as a wallet on a quiet pool does.
+// The pool saves roots lazily, so before a path is taken the harness saves one with `checkpoint()`
+// and waits for Raven to serve it, so every path in the run is taken at a saved count.
 //
 // Multisig: discovery runs a harness-side scanner over Raven cells (words 0 and 5 rebuilt with
 // owner = multisigOwner(gpk)). The coordinator carries (leafIndex, leafCount, root) in the signing
@@ -605,7 +605,7 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
     }
     return want;
   };
-  /** Save a root over every leaf so far, as a wallet on a quiet pool does, and wait for Raven to serve it. */
+  /** Save a root over every leaf so far and wait for Raven to serve it. */
   const saveRoot = async () => {
     await (await darkPool.checkpoint()).wait();
     return followed();

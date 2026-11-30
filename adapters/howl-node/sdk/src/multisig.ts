@@ -89,7 +89,7 @@ export interface MultisigFound<F, V> {
   readonly source: MultisigTagSource;
   /**
    * `confirmNote` on the commitment: `"unconfirmed"` until the note's block is held, `"unsaved"`
-   * while no saved root covers it.
+   * until a saved root covers it.
    */
   readonly check: NoteCheck;
 }
@@ -396,7 +396,9 @@ export async function checkSigningSession<F>(
     try {
       w = await source.merkleWitness(i, session.leafCount);
     } catch (e) {
-      if (!(e instanceof RangeError) && !(e instanceof HowlError && e.kind === "NotCheckpointed")) throw e;
+      // A count this signer's verified tree does not reach, or a leaf past it.
+      const count = e instanceof HowlError && (e.kind === "NotCheckpointed" || e.kind === "Stale");
+      if (!(e instanceof RangeError) && !count) throw e;
       throw new SigningSessionRefused("count", i, `leaf ${i} at count ${session.leafCount}: ${e.message}`);
     }
     if (!sameBytes(bytes(w.leaf), bytes(mine))) {

@@ -653,6 +653,8 @@ pub struct Engine {
     // there and the served view does not show it yet.
     unpublished: AtomicU64,
     freshness: Freshness,
+    #[cfg(feature = "fault-injection")]
+    fail_next_refresh: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Engine {
@@ -677,7 +679,15 @@ impl Engine {
             encodes: AtomicU64::new(0),
             unpublished: AtomicU64::new(u64::MAX),
             freshness: Freshness::default(),
+            #[cfg(feature = "fault-injection")]
+            fail_next_refresh: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Make the next refresh fail once, as a shard that cannot be read would.
+    #[cfg(feature = "fault-injection")]
+    pub fn fail_next_refresh(&self) {
+        self.fail_next_refresh.store(true, Ordering::SeqCst);
     }
 
     /// How current the view is, as the follower last established.
@@ -724,6 +734,10 @@ impl Engine {
     }
 
     fn rebuild(&self, store: &NoteStore, upper: &[Node], from: u64) -> Result<(), EngineError> {
+        #[cfg(feature = "fault-injection")]
+        if self.fail_next_refresh.swap(false, Ordering::SeqCst) {
+            return Err(EngineError::Scheme("injected refresh failure".to_owned()));
+        }
         let old = self.view.load_full();
         let n = store.leaf_count();
         let from = from.min(old.leaf_count).min(n);

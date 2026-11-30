@@ -2,28 +2,29 @@
 
 ## Unreleased
 
-Pairs with a node of wire version 2; a node of version 1 is refused.
-
 Breaking:
 
-- `NoteCheck` gains `"unsaved"`, and `"confirmed"` now means a note below the saved count. A caller
-  that reads anything other than `"unconfirmed"` as settled must handle `"unsaved"` as pending.
-- `merkleWitness(index, count)` and `openSigningSession(indices, count)` refuse a leaf at or past
-  the count with `NotCheckpointed`, as `witnessSource` does, where they threw `RangeError`.
-- `witnessSource` requires `leafCount`; `openWitnessSpend` reads it for a spend.
+- Wire version 2: every answer's header is 64 bytes and states `savedLeafCount`, the leaf count of
+  the pool's newest saved root (`CheckpointSaved`). This release pairs with a node of wire
+  version 2.
+- `HowlErrorKind` gains `"NotCheckpointed"`, for a leaf at or past the count a witness is built at,
+  and `HowlError` gains `root`, the root at that count.
+- `NoteCheck` gains `"unsaved"`: the tree's leaf at or past the saved count, pending until a saved
+  root covers it. `"confirmed"` is a note below the saved count.
+- `merkleWitness(index)` and `openSigningSession(indices)` build at `state.savedLeafCount`, the
+  count of the pool's newest saved root. `merkleWitness(index, count)` and
+  `openSigningSession(indices, count)` build at the count given, and a leaf at or past it is
+  `NotCheckpointed` on every path. A count past the verified tree is `Stale`.
+- `witnessSource` requires `leafCount`. `openWitnessSpend(options)` opens Howl's witness port for one
+  spend, every input at the newest saved count.
+- `SyncSnapshot` gains `savedLeafCount`; a snapshot from an earlier release loads at 0 and the next
+  sync sets it.
 
-- Every answer's header is 64 bytes and states `savedLeafCount`, the leaf count of the pool's newest
-  saved root (`CheckpointSaved`). `sync()` reports it and `state` holds it; a snapshot stores it.
-- `merkleWitness(index)` builds at `state.savedLeafCount`, the count of the pool's newest saved
-  root. A note at or past the count throws a `HowlError` of kind `NotCheckpointed`.
-  `merkleWitness(index, leafCount)` builds at the count given, as before.
-- `confirmNote` answers `"unsaved"` for the tree's leaf at or past the saved count: on chain, under
-  no saved root yet.
-- `openWitnessSpend(options)` opens Howl's witness port for one spend, every input at the newest
-  saved count; `witnessSource(options)` takes that count as a required `leafCount`. The port takes
-  Howl's `expectedLeafIndex` and refuses a commitment the wallet found at another index.
-- A witness sends the same requests whatever the leaf's position against the count.
-- `openSigningSession` defaults to the saved count and refuses a note past it.
+Also:
+
+- `sync()` reports `savedLeafCount`, and `state` holds it.
+- The witness port takes Howl's `expectedLeafIndex` and confirms the wallet found the commitment
+  at that index.
 
 ## 0.1.0-alpha.1
 

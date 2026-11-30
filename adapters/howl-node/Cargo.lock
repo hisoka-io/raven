@@ -597,6 +597,7 @@ dependencies = [
  "axum",
  "bincode",
  "howl-indexer",
+ "howl-node",
  "howl-poseidon2",
  "howl-prefix-feed",
  "howl-record",

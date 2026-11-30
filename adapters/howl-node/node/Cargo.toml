@@ -16,6 +16,10 @@ workspace = true
 name = "howl-node"
 path = "src/main.rs"
 
+[features]
+# A refresh failure on demand, for the suite only.
+fault-injection = []
+
 [dependencies]
 howl-indexer = { workspace = true }
 howl-prefix-feed = { workspace = true }
@@ -40,6 +44,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+howl-node = { path = ".", features = ["fault-injection"] }
 # the pinned-bytes suite builds a key under a fixed secret
 raven-inspire = { workspace = true, features = ["caller-secret-keys"] }
 howl-poseidon2 = { workspace = true }

@@ -32,9 +32,9 @@ recursive, with native bb (5.3.0 at the pinned commit).
 
 The pool saves its root lazily (`CheckpointSaved`): at 16 pending leaves, or at an inserting action or a
 `checkpoint()` call 10 minutes or more after the last. A wallet spends at the count of the newest saved
-root; when no saved root covers a note it is about to spend, the agent calls `checkpoint()` and waits
-for Raven to serve the new root, as a wallet on a quiet pool does. The Kage and multisig smoke saves a
-root the same way before each path it takes.
+root; before a spend whose note is past that count, the agent calls `checkpoint()` and waits for Raven
+to serve the new root, so every spend in the run proves at a saved count. The Kage and multisig smoke
+saves a root the same way before each path it takes.
 
 ## Running it locally
 
