@@ -6,6 +6,7 @@ import {
   bigintField,
   discoverySource,
   missRecord,
+  openSigningSession,
   RavenHowlSource,
   witnessSource,
   type DiscoveryReads,
@@ -93,5 +94,70 @@ describe("Howl's MerkleWitnessSource", () => {
     const { ws, seen } = port(new Map([[commitment(100), 100]]), async () => false);
     await expect(ws.witnessFor(commitment(100))).rejects.toMatchObject({ kind: "Protocol", message: /not known to the pool/ });
     expect(seen.map(([x, k]) => [x.leafIndex, k])).toEqual([[100, false]]);
+  });
+
+  it("refuses a note found at another index than the one the wallet asks for", async () => {
+    const { ws, seen } = port(new Map([[commitment(100), 100]]));
+    await expect(ws.witnessFor(commitment(100), 101)).rejects.toThrow(/at leaf 100, not 101/);
+    expect((await ws.witnessFor(commitment(100), 100)).leafIndex).toBe(100);
+    expect(seen.length).toBe(1);
+  });
+});
+
+describe("the count of the pool's newest saved root", () => {
+  // 1,100 leaves, of which the pool saved a root over the first 1,040
+  const pool = new Pool(1_100, new Map());
+  pool.savedLeafCount = 1_040;
+  const savedRoot = wasm.treeRoot(
+    1_040,
+    wasm.blockNode(pool.leaves.subarray(0, 1_024 * 32)),
+    pool.leaves.subarray(1_024 * 32, 1_040 * 32),
+  );
+  const commitment = (p: number): bigint => bigintField.fromBytes(pool.leaves.slice(p * 32, (p + 1) * 32));
+  const fresh = () => new RavenHowlSource({ transport: served(pool, new Set()), wasm, field: bigintField });
+
+  it("is where a witness is built by default, folding to the root saved there", async () => {
+    const src = fresh();
+    expect((await src.sync()).savedLeafCount).toBe(1_040);
+    expect(src.state.savedLeafCount).toBe(1_040);
+    const w = await src.merkleWitness(1_039);
+    expect(w.leafCount).toBe(1_040);
+    expect(hex(bigintField.toBytes(w.root))).toBe(hex(savedRoot));
+    expect(src.snapshot().savedLeafCount).toBe(1_040);
+  });
+
+  it("refuses a default witness past it with NotCheckpointed, and builds one at a count asked for", async () => {
+    const src = fresh();
+    await expect(src.merkleWitness(1_040)).rejects.toMatchObject({
+      kind: "NotCheckpointed",
+      message: /past the pool's newest saved root, over 1040 of 1100 leaves/,
+    });
+    expect((await src.merkleWitness(1_040, 1_100)).leafCount).toBe(1_100);
+  });
+
+  it("gives the wallet port no witness for a note no saved root covers", async () => {
+    const ws = witnessSource({
+      source: fresh(),
+      field: bigintField,
+      leafIndexOf: (c) => (c === commitment(1_050) ? 1_050 : c === commitment(10) ? 10 : undefined),
+      isKnownRoot: async (root) => hex(bigintField.toBytes(root)) === hex(savedRoot),
+    });
+    await expect(ws.witnessFor(commitment(1_050))).rejects.toMatchObject({ kind: "NotCheckpointed" });
+    expect(hex(bigintField.toBytes((await ws.witnessFor(commitment(10))).root))).toBe(hex(savedRoot));
+  });
+
+  it("is a signing session's default count, and a note past it opens no session", async () => {
+    const src = fresh();
+    const { session } = await openSigningSession(src, [10, 1_030]);
+    expect(session.leafCount).toBe(1_040);
+    expect(hex(bigintField.toBytes(session.root))).toBe(hex(savedRoot));
+    await expect(openSigningSession(src, [10, 1_060])).rejects.toMatchObject({ kind: "NotCheckpointed" });
+  });
+
+  it("is refused from a snapshot that names more than its leaves", () => {
+    const snap = { ...fresh().snapshot(), savedLeafCount: 1 };
+    expect(() => new RavenHowlSource({ transport: served(pool, new Set()), wasm, field: bigintField, snapshot: snap })).toThrow(
+      /1 saved leaves of 0/,
+    );
   });
 });

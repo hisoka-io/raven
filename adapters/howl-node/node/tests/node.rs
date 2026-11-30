@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use chain::{Fixture, Rng};
-use howl_indexer::{RawLog, TOPIC_LEAF_INSERTED};
+use howl_indexer::{RawLog, TOPIC_CHECKPOINT_SAVED, TOPIC_LEAF_INSERTED};
 use howl_node::engine::Engine;
 use howl_node::follow::{Follower, Step};
 use howl_node::http::{router, Served};
@@ -25,7 +25,9 @@ use howl_store::ROWS_PER_SHARD;
 use howl_wire::tree::{fold, Node, TreeView, BLOCK_LEAVES};
 use howl_wire::{Answer, Body, Kind};
 use raven_inspire_session::SessionStoreLimits;
-use support::{extend, fixture_tree, root_of, FakeChain, Http, Reader};
+use support::{
+    extend, extend_saving, fixture_tree, root_of, scalar, FakeChain, Http, LeanTree, Reader,
+};
 
 struct TestNode {
     follower: Follower<FakeChain>,
@@ -119,13 +121,19 @@ impl TestNode {
     }
 }
 
-/// `root after leaf i` for every `LeafInserted` in `logs`: the root at count `i + 1`.
+/// Every root the pool saved in `logs`, by the count it covers: `LeafInserted(i)` covers
+/// `i + 1` leaves, `CheckpointSaved` names its count.
 fn chain_roots(pool: [u8; 20], logs: &[RawLog]) -> HashMap<u64, [u8; 32]> {
+    let count = |word: &[u8]| u64::from_be_bytes(word[24..32].try_into().expect("8"));
     logs.iter()
-        .filter(|log| log.address == pool && log.topics.first() == Some(&TOPIC_LEAF_INSERTED))
-        .map(|log| {
-            let index = u64::from_be_bytes(log.topics[1][24..].try_into().expect("8"));
-            (index + 1, log.data[32..64].try_into().expect("32"))
+        .filter(|log| log.address == pool)
+        .filter_map(|log| match log.topics.first() {
+            Some(&TOPIC_LEAF_INSERTED) => Some((
+                count(&log.topics[1]) + 1,
+                log.data[32..64].try_into().expect("32"),
+            )),
+            Some(&TOPIC_CHECKPOINT_SAVED) => Some((count(&log.data), log.topics[1])),
+            _ => None,
         })
         .collect()
 }
@@ -355,6 +363,50 @@ async fn a_cold_catch_up_reads_in_frames_and_needs_no_old_state() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_read_holding_more_than_one_batch_is_cut_at_the_leaves_it_holds() {
+    let fixture = Fixture::load();
+    // 3,000 empty blocks grow the range to its cap; then 200 blocks of 512 leaves, which one read
+    // of an endpoint with no result cap returns whole: 102,400 leaves and 200 saved roots.
+    let (mut tree, mut leaves) = fixture_tree(&fixture);
+    let ext = extend(
+        fixture.pool,
+        &mut tree,
+        fixture.head + 3_001,
+        200,
+        512,
+        0x5b,
+    );
+    let mut logs = fixture.logs.clone();
+    logs.extend(ext.logs);
+    leaves.extend(ext.leaves);
+    let chain = FakeChain::new(
+        fixture.pool,
+        fixture.first_block,
+        logs,
+        ext.last_block + 100,
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = config(dir.path(), &fixture, Duration::from_secs(3_600));
+    config.max_range = 50_000;
+    let mut node = TestNode::start_with(config, chain.clone());
+    let steps = node.catch_up().await;
+    assert!(
+        chain.largest_read() > howl_store::MAX_BATCH_ROWS,
+        "no read held more than a batch"
+    );
+    for step in &steps {
+        if let Step::Read { leaves, .. } = step {
+            assert!(leaves.end - leaves.start <= howl_store::MAX_BATCH_ROWS as u64);
+        }
+    }
+    let served = node.sync().await;
+    assert_eq!(
+        (served.leaf_count, served.root, served.saved_leaf_count),
+        (leaves.len() as u64, root_of(&leaves), leaves.len() as u64)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dense_blocks_after_a_sparse_stretch_are_read_within_the_endpoints_cap() {
     let fixture = Fixture::load();
     // 3,000 empty blocks grow the range to its cap; then 60 blocks of 512 leaves each.
@@ -369,8 +421,8 @@ async fn dense_blocks_after_a_sparse_stretch_are_read_within_the_endpoints_cap()
         logs,
         ext.last_block + 100,
     );
-    // An endpoint that answers at most 8,192 logs: 4,096 leaves at two logs each.
-    chain.cap_logs(8_192);
+    // An endpoint that answers at most 4,104 logs: 8 blocks of 512 leaves and a saved root.
+    chain.cap_logs(4_104);
     let dir = tempfile::tempdir().expect("tempdir");
     let mut config = config(dir.path(), &fixture, Duration::from_secs(3_600));
     config.max_range = 50_000;
@@ -506,7 +558,16 @@ async fn a_path_folds_to_the_pool_root_at_any_count_across_blocks() {
         "the chain's root, folded from scratch"
     );
 
-    let roots = chain_roots(fixture.pool, &logs);
+    // The pool saves roots at block ends; every other count's root is the reference tree's,
+    // which agrees with each one the pool saved.
+    let mut reference = LeanTree::default();
+    let roots: HashMap<u64, [u8; 32]> = (1u64..)
+        .zip(&leaves)
+        .map(|(n, leaf)| (n, reference.insert(scalar(leaf))))
+        .collect();
+    for (n, saved) in chain_roots(fixture.pool, &logs) {
+        assert_eq!(roots[&n], saved, "the pool's root at {n}");
+    }
     let mut rng = Rng(0x9a7);
     let mut checked = 0;
     let boundaries = [1_024, 2_048, 3_072, 4_096, 5_120, total];
@@ -647,6 +708,115 @@ async fn a_restart_resumes_where_the_table_stopped() {
             "{path}"
         );
     }
+}
+
+/// The newest count a root was saved over in `logs` up to block `to`.
+fn saved_by(pool: [u8; 20], logs: &[RawLog], to: u64) -> u64 {
+    let below: Vec<RawLog> = logs
+        .iter()
+        .filter(|log| log.block_number <= to)
+        .cloned()
+        .collect();
+    chain_roots(pool, &below).into_keys().max().unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_answer_names_the_count_the_newest_saved_root_covers() {
+    let fixture = Fixture::load();
+    let (tree, base) = fixture_tree(&fixture);
+    let mut tree_a = tree.clone();
+    // 17 leaves a block, a root saved once 40 wait: the newest leaves are past it.
+    let a = extend_saving(
+        fixture.pool,
+        &mut tree_a,
+        fixture.head + 1,
+        91,
+        17,
+        0x5a7e,
+        40,
+    );
+    let mut logs_a = fixture.logs.clone();
+    logs_a.extend(a.logs.clone());
+    let mut leaves_a = base.clone();
+    leaves_a.extend(&a.leaves);
+    let saved = saved_by(fixture.pool, &logs_a, a.last_block);
+    assert!(saved > base.len() as u64 && saved < leaves_a.len() as u64);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chain = FakeChain::new(
+        fixture.pool,
+        fixture.first_block,
+        logs_a.clone(),
+        a.last_block,
+    );
+    let mut node = TestNode::start(dir.path(), &fixture, chain.clone());
+    node.catch_up().await;
+    let served = node.sync().await;
+    assert_eq!(served.leaf_count, leaves_a.len() as u64);
+    assert_eq!(served.root, root_of(&leaves_a));
+    assert_eq!(served.saved_leaf_count, saved);
+    for path in [
+        "/howl/v1/block/0",
+        "/howl/v1/upper?since=0",
+        "/howl/v1/prefixes?since=0",
+    ] {
+        assert_eq!(
+            node.http.answer(path).await.saved_leaf_count,
+            saved,
+            "{path}"
+        );
+    }
+    // A path at the saved count folds to the root the pool saved there.
+    let (leaf, path) = path_from_routes(&node.http, 300, saved).await;
+    assert_eq!(leaf, leaves_a[300]);
+    assert_eq!(path.root, chain_roots(fixture.pool, &logs_a)[&saved]);
+    drop(node);
+
+    let mut node = TestNode::start(dir.path(), &fixture, chain.clone());
+    assert_eq!(
+        node.sync().await.saved_leaf_count,
+        saved,
+        "kept across a restart"
+    );
+
+    // A fork after block 50 of A: the rewind restores the count saved at the mark it keeps.
+    let fork_block = fixture.head + 1 + 50;
+    let kept = 50 * 17;
+    let mut tree_b = tree;
+    let mut leaves_b = base.clone();
+    for leaf in &a.leaves[..kept] {
+        tree_b.insert(scalar(leaf));
+        leaves_b.push(*leaf);
+    }
+    let b = extend_saving(fixture.pool, &mut tree_b, fork_block, 30, 11, 0x5a7f, 40);
+    leaves_b.extend(&b.leaves);
+    let mut logs_b: Vec<RawLog> = logs_a
+        .iter()
+        .filter(|l| l.block_number < fork_block)
+        .cloned()
+        .collect();
+    logs_b.extend(b.logs.clone());
+    chain.fork(fork_block, b.logs);
+    chain.set_head(b.last_block);
+    let Step::Rewound {
+        block: Some(block), ..
+    } = node.step().await
+    else {
+        panic!("the node notices the reorganisation first");
+    };
+    let rewound = node.sync().await;
+    assert_eq!(
+        rewound.saved_leaf_count,
+        saved_by(fixture.pool, &logs_a, block)
+    );
+    assert!(rewound.saved_leaf_count <= rewound.leaf_count);
+    node.catch_up().await;
+    let after = node.sync().await;
+    assert_eq!(after.leaf_count, leaves_b.len() as u64);
+    assert_eq!(
+        after.saved_leaf_count,
+        saved_by(fixture.pool, &logs_b, b.last_block)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -839,14 +1009,14 @@ async fn refusals_name_the_state_they_were_refused_against() {
         node.http.post("/howl/v1/notes", body.clone()).await.0,
         StatusCode::BAD_REQUEST
     );
-    body[1] = 2;
+    body[1] = 1;
     assert_eq!(
         node.http.post("/howl/v1/notes", body).await.0,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
         node.http
-            .post("/howl/v1/session", vec![0, 1, 0, 1, 7])
+            .post("/howl/v1/session", vec![0, 2, 0, 1, 7])
             .await
             .0,
         StatusCode::BAD_REQUEST
@@ -1155,7 +1325,7 @@ async fn a_sync_skips_the_newest_leaves_the_wallet_holds() {
     );
     let (status, idle) = node.http.get(&idle_path).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(idle.len(), 56 + 16 + 16 + 8);
+    assert_eq!(idle.len(), 64 + 16 + 16 + 8);
     // Part of the newest block held: only the rest comes.
     for held in [n - 5, start + 1, start, start.saturating_sub(7), 0] {
         let answer = node

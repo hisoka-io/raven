@@ -2,9 +2,10 @@
 //!
 //! Every answer starts with the same [`Header`]: the wire version, the parameter set the
 //! private reads run under, the route, and the tree state the answer was read from - the leaf
-//! count, the chain block it reflects and the pool's root at that count. Everything in one
-//! answer is read from that one state, so the rows of a feed segment, a block's leaves and
-//! the upper nodes in it agree with each other and with the root.
+//! count, the chain block it reflects, the root at that count and the count the pool's newest
+//! saved root covers. Everything in one answer is read from that one state, so the rows of a
+//! feed segment, a block's leaves and the upper nodes in it agree with each other and with the
+//! root.
 //!
 //! A request body starts with a [`RequestPrefix`]: the wire version and the parameter set the
 //! caller built its keys and queries under. A node refuses a body made for another one. Under
@@ -19,7 +20,7 @@
 pub mod tree;
 
 /// Version of this wire. Any change to a layout below is a new version.
-pub const WIRE_VERSION: u16 = 1;
+pub const WIRE_VERSION: u16 = 2;
 
 /// Parameter set of the private reads: ring dimension 2,048, one 60-bit modulus, plaintext
 /// modulus 65,537, 256-byte cells, responses switched to the 36-bit modulus.
@@ -80,7 +81,7 @@ pub const PREFIX_BYTES: usize = 6;
 pub const NODE_BYTES: usize = 32;
 
 /// Bytes of [`Header`] on the wire.
-pub const HEADER_BYTES: usize = 56;
+pub const HEADER_BYTES: usize = 64;
 
 /// Bytes of [`RequestPrefix`] on the wire.
 pub const REQUEST_PREFIX_BYTES: usize = 4;
@@ -192,7 +193,7 @@ impl TryFrom<u8> for Kind {
 /// The first [`HEADER_BYTES`] of every answer.
 ///
 /// Layout: `version u16 | param_set u16 | kind u8 | 3 zero bytes | leaf_count u64 |
-/// block u64 | root [32]`.
+/// block u64 | root [32] | saved_leaf_count u64`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     /// Parameter set of the node's private reads.
@@ -205,6 +206,9 @@ pub struct Header {
     pub block: u64,
     /// The pool's root at `leaf_count`, zero for an empty tree.
     pub root: [u8; 32],
+    /// Leaves the pool's newest saved root covers, at most `leaf_count`. A Merkle path at any
+    /// other count folds to a root the pool may not know.
+    pub saved_leaf_count: u64,
 }
 
 impl Header {
@@ -219,6 +223,7 @@ impl Header {
         w.u64(self.leaf_count);
         w.u64(self.block);
         w.bytes(&self.root);
+        w.u64(self.saved_leaf_count);
         out.copy_from_slice(&w.0);
         out
     }
@@ -226,8 +231,8 @@ impl Header {
     /// Read a header and return it with the bytes after it.
     ///
     /// # Errors
-    /// [`WireError`] for a short buffer, another version, an unknown route or non-zero
-    /// reserved bytes.
+    /// [`WireError`] for a short buffer, another version, an unknown route, non-zero
+    /// reserved bytes or a saved count past the leaf count.
     pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), WireError> {
         let mut r = Reader::new("header", bytes);
         let version = r.u16()?;
@@ -245,7 +250,13 @@ impl Header {
             leaf_count: r.u64()?,
             block: r.u64()?,
             root: r.array()?,
+            saved_leaf_count: r.u64()?,
         };
+        if header.saved_leaf_count > header.leaf_count {
+            return Err(WireError::Invalid(
+                "the saved root covers more leaves than the answer holds",
+            ));
+        }
         Ok((header, r.rest()))
     }
 }
@@ -553,6 +564,8 @@ pub struct Answer {
     pub block: u64,
     /// Root of the state read.
     pub root: [u8; 32],
+    /// Leaves the pool's newest saved root covers in the state read.
+    pub saved_leaf_count: u64,
     /// The body.
     pub body: Body,
 }
@@ -567,6 +580,7 @@ impl Answer {
             leaf_count: self.leaf_count,
             block: self.block,
             root: self.root,
+            saved_leaf_count: self.saved_leaf_count,
         }
     }
 
@@ -666,6 +680,7 @@ impl Answer {
             leaf_count: header.leaf_count,
             block: header.block,
             root: header.root,
+            saved_leaf_count: header.saved_leaf_count,
             body,
         })
     }

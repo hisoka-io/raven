@@ -2,11 +2,12 @@
 //!
 //! The follower needs the chain id it was given, a pool count read by block hash (EIP-1898) at
 //! the head and at the walk depth below it, and the pool's logs from the deployment block under
-//! the four-topic filter. An endpoint that fails any of these fails the follower's steps later,
+//! the five-topic filter. An endpoint that fails any of these fails the follower's steps later,
 //! so the check names which one before a node is started on it.
 
 use howl_indexer::{
-    TOPIC_GENESIS_SEEDED, TOPIC_LEAF_INSERTED, TOPIC_NEW_NOTE, TOPIC_NEW_PRIVATE_MEMO,
+    TOPIC_CHECKPOINT_SAVED, TOPIC_GENESIS_SEEDED, TOPIC_LEAF_INSERTED, TOPIC_NEW_NOTE,
+    TOPIC_NEW_PRIVATE_MEMO,
 };
 
 use crate::chain::{Chain, ChainError, RpcChain};
@@ -14,7 +15,8 @@ use crate::chain::{Chain, ChainError, RpcChain};
 /// Blocks from the deployment block the logs read asks for at most; halved while refused.
 pub const LOGS_WINDOW: u64 = 10_000;
 
-const TOPICS: [([u8; 32], &str); 4] = [
+const TOPICS: [([u8; 32], &str); 5] = [
+    (TOPIC_CHECKPOINT_SAVED, "CheckpointSaved"),
     (TOPIC_LEAF_INSERTED, "LeafInserted"),
     (TOPIC_GENESIS_SEEDED, "GenesisSeeded"),
     (TOPIC_NEW_NOTE, "NewNote"),
@@ -152,6 +154,16 @@ async fn logs_from_deployment(chain: &RpcChain, expect: &Expect, head: u64) -> V
                 "event_filter",
                 false,
                 "the answer holds logs of another address or topic",
+            )
+        } else if present.contains(&"GenesisSeeded")
+            && !present.contains(&"CheckpointSaved")
+            && !present.contains(&"LeafInserted")
+        {
+            // The pool saves a root over leaf 0 in the same transaction that seeds it.
+            finding(
+                "event_filter",
+                false,
+                "the answer holds the genesis leaf and no root saved over it",
             )
         } else {
             finding(

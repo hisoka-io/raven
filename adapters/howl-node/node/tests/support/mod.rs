@@ -18,7 +18,16 @@ use ark_ff::{BigInteger, PrimeField};
 use axum::body::Body as HttpBody;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use howl_indexer::{RawLog, TOPIC_LEAF_INSERTED, TOPIC_NEW_NOTE, TOPIC_NEW_PRIVATE_MEMO};
+use howl_indexer::{
+    RawLog, TOPIC_CHECKPOINT_SAVED, TOPIC_GENESIS_SEEDED, TOPIC_NEW_NOTE, TOPIC_NEW_PRIVATE_MEMO,
+};
+
+/// Whether `log` inserts a leaf.
+pub fn is_leaf(log: &RawLog) -> bool {
+    log.topics
+        .first()
+        .is_some_and(|t| [TOPIC_GENESIS_SEEDED, TOPIC_NEW_NOTE, TOPIC_NEW_PRIVATE_MEMO].contains(t))
+}
 use howl_node::chain::{BlockLog, Chain, ChainError, Header};
 use howl_wire::{Answer, Body, RequestPrefix, PARAM_SET_D2048_CELL256};
 use http_body_util::BodyExt;
@@ -368,10 +377,7 @@ impl Chain for FakeChain {
                 message: format!("query returned more than {cap} results"),
             });
         }
-        let leaves = read
-            .iter()
-            .filter(|l| l.log.topics.first() == Some(&TOPIC_LEAF_INSERTED))
-            .count();
+        let leaves = read.iter().filter(|l| is_leaf(&l.log)).count();
         inner.largest_read = inner.largest_read.max(leaves);
         Ok(read)
     }
@@ -407,9 +413,7 @@ impl Chain for FakeChain {
                 .logs
                 .iter()
                 .filter(|log| {
-                    log.address == inner.pool
-                        && log.block_number <= number
-                        && log.topics.first() == Some(&TOPIC_LEAF_INSERTED)
+                    log.address == inner.pool && log.block_number <= number && is_leaf(log)
                 })
                 .count() as u64,
         ))
@@ -439,8 +443,9 @@ pub struct Extension {
     pub last_block: u64,
 }
 
-/// `blocks` blocks of `per_block` notes each, from `first_block`, continuing `tree`.
-/// Every other note is an incoming one.
+/// `blocks` blocks of `per_block` notes each, from `first_block`, continuing `tree`, as a
+/// pool that saves its root at the end of every block emits them. Every other note is an
+/// incoming one.
 pub fn extend(
     pool: [u8; 20],
     tree: &mut LeanTree,
@@ -449,24 +454,30 @@ pub fn extend(
     per_block: u64,
     seed: u64,
 ) -> Extension {
+    extend_saving(pool, tree, first_block, blocks, per_block, seed, 1)
+}
+
+/// [`extend`], with the root saved at the end of a block only once `every` leaves wait.
+pub fn extend_saving(
+    pool: [u8; 20],
+    tree: &mut LeanTree,
+    first_block: u64,
+    blocks: u64,
+    per_block: u64,
+    seed: u64,
+    every: u64,
+) -> Extension {
     let mut rng = Rng(seed);
     let mut logs = Vec::new();
     let mut leaves = Vec::new();
+    let mut saved = tree.len();
     for block in first_block..first_block + blocks {
+        let mut root = None;
         for k in 0..per_block {
             let index = tree.len();
             let commitment = random_scalar(&mut rng);
-            let root = tree.insert(scalar(&commitment));
+            root = Some(tree.insert(scalar(&commitment)));
             leaves.push(commitment);
-            let mut inserted = commitment.to_vec();
-            inserted.extend_from_slice(&root);
-            logs.push(RawLog {
-                block_number: block,
-                log_index: 2 * k,
-                address: pool,
-                topics: vec![TOPIC_LEAF_INSERTED, word(index)],
-                data: inserted,
-            });
             let tag = random_scalar(&mut rng);
             let mut data = Vec::new();
             let topics = if index.is_multiple_of(2) {
@@ -482,10 +493,20 @@ pub fn extend(
             }
             logs.push(RawLog {
                 block_number: block,
-                log_index: 2 * k + 1,
+                log_index: k,
                 address: pool,
                 topics,
                 data,
+            });
+        }
+        if let Some(root) = root.filter(|_| tree.len() >= saved + every.max(1)) {
+            saved = tree.len();
+            logs.push(RawLog {
+                block_number: block,
+                log_index: per_block,
+                address: pool,
+                topics: vec![TOPIC_CHECKPOINT_SAVED, root],
+                data: word(saved).to_vec(),
             });
         }
     }

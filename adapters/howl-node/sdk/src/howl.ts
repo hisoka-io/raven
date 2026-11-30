@@ -35,7 +35,10 @@ export function discoverySource<F>(source: DiscoveryReads<F>): HowlDiscoverySour
 
 /** Howl's `MerkleWitnessSource`. */
 export interface HowlWitnessSource<F> {
-  witnessFor(commitment: F): Promise<{ readonly leafIndex: number; readonly siblings: readonly F[]; readonly root: F }>;
+  witnessFor(
+    commitment: F,
+    expectedLeafIndex?: number,
+  ): Promise<{ readonly leafIndex: number; readonly siblings: readonly F[]; readonly root: F }>;
 }
 
 export interface WitnessSourceOptions<F> {
@@ -57,17 +60,22 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 /**
- * Howl's `MerkleWitnessSource` over `source`, for the wallet's own notes. It refuses a commitment
- * the wallet did not find, a tree leaf that is not that commitment, and a root the pool does not
- * know, so a proof is never built on any of them.
+ * Howl's `MerkleWitnessSource` over `source`, for the wallet's own notes, at the count of the
+ * pool's newest saved root. It refuses a commitment the wallet did not find or found at another
+ * index than the one asked for, a note no saved root covers yet (`NotCheckpointed`), a tree leaf
+ * that is not that commitment, and a root the pool does not know, so a proof is never built on
+ * any of them.
  */
 export function witnessSource<F>(options: WitnessSourceOptions<F>): HowlWitnessSource<F> {
   const { source, field } = options;
   return {
-    witnessFor: async (commitment) => {
+    witnessFor: async (commitment, expectedLeafIndex) => {
       const leafIndex = await options.leafIndexOf(commitment);
       if (leafIndex === undefined) {
         throw new RangeError("the commitment is not a note this wallet found");
+      }
+      if (expectedLeafIndex !== undefined && expectedLeafIndex !== leafIndex) {
+        throw new RangeError(`the wallet found this commitment at leaf ${leafIndex}, not ${expectedLeafIndex}`);
       }
       const witness = await source.merkleWitness(leafIndex);
       if (!sameBytes(field.toBytes(witness.leaf), field.toBytes(commitment))) {

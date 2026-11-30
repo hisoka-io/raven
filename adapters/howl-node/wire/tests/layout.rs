@@ -13,14 +13,16 @@ use howl_wire::{
 const LEAF_COUNT: u64 = 0x0102_0304_0506_0708;
 const BLOCK: u64 = 0x1112_1314_1516_1718;
 const ROOT: [u8; 32] = [0xaa; 32];
+const SAVED: u64 = 0x0102_0304_0506_0700;
 
-/// The header written out field by field: version 1, parameter set 1, the route, three
-/// zero bytes, the leaf count, the block and the root, all big-endian.
+/// The header written out field by field: version 2, parameter set 1, the route, three
+/// zero bytes, the leaf count, the block, the root and the saved count, all big-endian.
 fn header(kind: u8) -> Vec<u8> {
-    let mut out = vec![0x00, 0x01, 0x00, 0x01, kind, 0x00, 0x00, 0x00];
+    let mut out = vec![0x00, 0x02, 0x00, 0x01, kind, 0x00, 0x00, 0x00];
     out.extend_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
     out.extend_from_slice(&[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]);
     out.extend_from_slice(&ROOT);
+    out.extend_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x00]);
     out
 }
 
@@ -30,6 +32,7 @@ fn answer(body: Body) -> Answer {
         leaf_count: LEAF_COUNT,
         block: BLOCK,
         root: ROOT,
+        saved_leaf_count: SAVED,
         body,
     }
 }
@@ -59,21 +62,32 @@ fn pinned(body: Body, kind: u8, tail: &[u8]) {
 }
 
 #[test]
-fn the_header_is_56_bytes_in_a_fixed_order() {
+fn the_header_is_64_bytes_in_a_fixed_order() {
     let h = Header {
         param_set: PARAM_SET_D2048_CELL256,
         kind: Kind::Sync,
         leaf_count: LEAF_COUNT,
         block: BLOCK,
         root: ROOT,
+        saved_leaf_count: SAVED,
     };
     assert_eq!(h.encode().to_vec(), header(5));
-    assert_eq!(HEADER_BYTES, 56);
+    assert_eq!(HEADER_BYTES, 64);
     let mut other_version = header(5);
-    other_version[1] = 2;
+    other_version[1] = 1;
     assert_eq!(
         Header::decode(&other_version),
-        Err(WireError::Version { got: 2 })
+        Err(WireError::Version { got: 1 })
+    );
+    // A saved root over more leaves than the answer holds names no state.
+    let mut past = header(5);
+    past[56..64].copy_from_slice(&(LEAF_COUNT + 1).to_be_bytes());
+    assert!(matches!(Header::decode(&past), Err(WireError::Invalid(_))));
+    let mut at = header(5);
+    at[56..64].copy_from_slice(&LEAF_COUNT.to_be_bytes());
+    assert_eq!(
+        Header::decode(&at).expect("decodes").0.saved_leaf_count,
+        LEAF_COUNT
     );
     let mut reserved = header(5);
     reserved[6] = 1;
@@ -214,14 +228,14 @@ fn a_request_starts_with_version_and_parameter_set() {
     let prefix = RequestPrefix {
         param_set: PARAM_SET_D2048_CELL256,
     };
-    assert_eq!(prefix.encode(), [0, 1, 0, 1]);
-    let (decoded, rest) = RequestPrefix::decode(&[0, 1, 0, 1, 0xee]).expect("decodes");
+    assert_eq!(prefix.encode(), [0, 2, 0, 1]);
+    let (decoded, rest) = RequestPrefix::decode(&[0, 2, 0, 1, 0xee]).expect("decodes");
     assert_eq!((decoded, rest), (prefix, &[0xee][..]));
     assert_eq!(
-        RequestPrefix::decode(&[0, 2, 0, 1]),
-        Err(WireError::Version { got: 2 })
+        RequestPrefix::decode(&[0, 1, 0, 1]),
+        Err(WireError::Version { got: 1 })
     );
-    assert!(RequestPrefix::decode(&[0, 1, 0]).is_err());
+    assert!(RequestPrefix::decode(&[0, 2, 0]).is_err());
 }
 
 #[test]
@@ -261,6 +275,7 @@ fn parameter_set_2_is_a_header_field_and_a_request_prefix() {
         leaf_count: LEAF_COUNT,
         block: BLOCK,
         root: ROOT,
+        saved_leaf_count: SAVED,
     };
     let mut expected = header(5);
     expected[3] = 2;
@@ -269,7 +284,7 @@ fn parameter_set_2_is_a_header_field_and_a_request_prefix() {
     let prefix = RequestPrefix {
         param_set: PARAM_SET_D2048_CELL256_P16,
     };
-    assert_eq!(prefix.encode(), [0, 1, 0, 2]);
+    assert_eq!(prefix.encode(), [0, 2, 0, 2]);
 }
 
 #[test]

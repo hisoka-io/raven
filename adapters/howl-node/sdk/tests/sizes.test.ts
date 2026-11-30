@@ -1,6 +1,6 @@
 // The README's table of sizes on the wire, held to what the wasm builds. Upload sizes are measured
 // here; the download sizes are the ones the node and live suites pin (9,874 and 9,212 B per slot,
-// 58 B of header and count).
+// 66 B of header and count).
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fixtureFile, wasm } from "./helpers/fixture.js";
@@ -15,18 +15,18 @@ interface SetSizes {
 }
 
 const SIZES: Record<1 | 2, SetSizes> = {
-  1: { key: 46_256, slotUp: 15_477, slotDown: 9_874, framingUp: 24, framingDown: 58, inline: 46_244 },
-  2: { key: 4 + 15_394, slotUp: 7_460, slotDown: 9_212, framingUp: 15, framingDown: 58, inline: 15_386 },
+  1: { key: 46_256, slotUp: 15_477, slotDown: 9_874, framingUp: 24, framingDown: 66, inline: 46_244 },
+  2: { key: 4 + 15_394, slotUp: 7_460, slotDown: 9_212, framingUp: 15, framingDown: 66, inline: 15_386 },
 };
 
 /** The fixture's params answer as a set-2 node sends it (as in kat.test.ts). */
 function params(set: 1 | 2): Uint8Array {
   const set1 = fixtureFile("params.bin");
   if (set === 1) return set1;
-  const out = new Uint8Array(56 + 14 + 4 + 2);
-  out.set(set1.subarray(0, 56 + 14));
+  const out = new Uint8Array(64 + 14 + 4 + 2);
+  out.set(set1.subarray(0, 64 + 14));
   out[3] = 2;
-  out.set([0, 0, 0, 2, 0, 2], 56 + 14);
+  out.set([0, 0, 0, 2, 0, 2], 64 + 14);
   return out;
 }
 

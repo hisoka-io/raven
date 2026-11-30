@@ -15,7 +15,8 @@ use axum::routing::post;
 use axum::{Json, Router};
 use chain::Fixture;
 use howl_indexer::{
-    TOPIC_GENESIS_SEEDED, TOPIC_LEAF_INSERTED, TOPIC_NEW_NOTE, TOPIC_NEW_PRIVATE_MEMO,
+    TOPIC_CHECKPOINT_SAVED, TOPIC_GENESIS_SEEDED, TOPIC_LEAF_INSERTED, TOPIC_NEW_NOTE,
+    TOPIC_NEW_PRIVATE_MEMO,
 };
 use howl_node::chain::{unhex, BlockLog, Chain, RpcChain, SELECTOR_NEXT_LEAF_INDEX};
 use howl_node::follow::Step;
@@ -73,6 +74,7 @@ async fn endpoint(
             let filter = &params[0];
             assert_eq!(filter["address"], json!(hex(&pool)));
             let topics: Vec<String> = [
+                TOPIC_CHECKPOINT_SAVED,
                 TOPIC_LEAF_INSERTED,
                 TOPIC_GENESIS_SEEDED,
                 TOPIC_NEW_NOTE,

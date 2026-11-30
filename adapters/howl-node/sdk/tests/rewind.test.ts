@@ -30,7 +30,7 @@ interface Node {
 
 /** A header-only answer of route `kind`. */
 function bare(kind: number): Uint8Array {
-  const body = new Uint8Array(56);
+  const body = new Uint8Array(64);
   body[4] = kind;
   return body;
 }
@@ -54,6 +54,7 @@ function rig(start: Pool) {
     leafCount: node.at.count,
     block: 0,
     root: new Uint8Array(32),
+    savedLeafCount: node.at.count,
     base: 0,
     next: 0,
     rows: new Uint8Array(0),
@@ -98,7 +99,7 @@ function rig(start: Pool) {
     HowlClient: Client,
     HowlTree: wasm.HowlTree,
     decodeAnswer: (bytes: Uint8Array) =>
-      bytes.length === 56 && (bytes[4] === KIND.params || bytes[4] === KIND.notes)
+      bytes.length === 64 && (bytes[4] === KIND.params || bytes[4] === KIND.notes)
         ? view(bytes[4]!)
         : wasm.decodeAnswer(bytes),
   };
@@ -151,7 +152,7 @@ function armRoot(node: Node, k: number): void {
       stage = 2;
       const ex = node.at.upperAnswer(0);
       const body = ex.body.slice();
-      if (k < Math.floor(node.at.count / BLOCK)) body[56 + 16 + k * 32 + 31]! ^= 1;
+      if (k < Math.floor(node.at.count / BLOCK)) body[64 + 16 + k * 32 + 31]! ^= 1;
       return { ...ex, body };
     }
     return null;

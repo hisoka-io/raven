@@ -8,13 +8,13 @@ import { chainRoots, fixture, fixtureFile, hex, unhex, walletTags, wasm } from "
 
 // SHA-256 of each route's answer on the fixture chain, as the node's own suite pins them.
 const NODE_PINS: Record<string, string> = {
-  "params.bin": "47c144e937dd62769c92892c199acc69de0066f2d4bb78444e875235839a0d9c",
-  "prefixes-0.bin": "49a44d2ab56fbdfc5f57ba713e98e6a7c76a0904ad38534d9a2b18f8da4f2edc",
-  "prefixes-150.bin": "939f311abfd55b30d2ca5bb1e95df34bf520537ab85b3ac35c7e63967ac17bc9",
-  "block-0.bin": "75769077eb6fb0a94b116e5f616c188fbbc60f88242999f3103263bd54fbf83b",
-  "upper-0.bin": "b6c0471f1b3a5d03ff436b385fe587cd3504396cf3cac691a437915151e7a7bd",
-  "sync-100-0.bin": "6dc751b78d9b2a24800ba1efa0354be06413ee148253f3dc5eee86e6e687f49f",
-  "stale-161.bin": "984447469cff283a66b0b9ccc21f491dd67427f7aeef21304cdcd7670eb68014",
+  "params.bin": "00bf7ae8e576822ba929e2c75cc6f2b51ee8245df78afcde76658cddcbc7f10b",
+  "prefixes-0.bin": "22ae502da9f68f692736b0e3d92bd69db37d4b9ce012adb970320574cca39c93",
+  "prefixes-150.bin": "70bc5915f8ff248c0e43c3f16ed44ab6f3a295c0955dfc31cc1b8393e2bc1896",
+  "block-0.bin": "648c07a19c7999d2018723ba2bd4a6c78243113dd72eee76b1a191260a1b2e33",
+  "upper-0.bin": "ee940ad16e38216fdcaa3a7dcfd6b2b466faf9c9c8f758d99beaf817e46cc1db",
+  "sync-100-0.bin": "ba5992bab0bb314f284d6be36e9ac661c28623640cdd7c15542fa53b4e907ef3",
+  "stale-161.bin": "c75c89ae2a705f49f25f731c4eee312faab28ccd72143281b777c3fd911bf208",
 };
 
 const feedRows = (from: number, to: number): string =>
@@ -56,6 +56,8 @@ describe("answers the fixture node served", () => {
 
     const sync = wasm.decodeAnswer(fixtureFile("sync-100-0.bin"));
     expect([sync.kind, sync.base, sync.next, sync.blockIndex]).toEqual([KIND.sync, 100, 160, 0]);
+    // the fixture pool saved a root per leaf
+    expect(sync.savedLeafCount).toBe(160);
     expect(hex(sync.rows)).toBe(feedRows(100, 160));
     expect(hex(sync.blockLeaves)).toBe(hex(block.blockLeaves));
 
@@ -71,10 +73,15 @@ describe("answers the fixture node served", () => {
     const fewer = bytes.slice();
     // leaf count 100 in the header, 160 leaves in the body
     new DataView(fewer.buffer).setBigUint64(8, 100n, false);
+    new DataView(fewer.buffer).setBigUint64(56, 100n, false);
     expect(() => wasm.decodeAnswer(fewer)).toThrow(/carries 160 leaves/);
     const version = bytes.slice();
-    version[1] = 2;
+    version[1] = 1;
     expect(() => wasm.decodeAnswer(version)).toThrow(/wire version/);
+    const saved = bytes.slice();
+    // a saved root over 161 leaves of 160
+    new DataView(saved.buffer).setBigUint64(56, 161n, false);
+    expect(() => wasm.decodeAnswer(saved)).toThrow(/saved root covers more leaves/);
     const set = bytes.slice();
     set[3] = 3;
     expect(() => wasm.decodeAnswer(set)).toThrow(/parameter set/);
@@ -144,7 +151,7 @@ describe("the private-read client", () => {
     }
     const other = params.slice();
     // entry bytes 512
-    new DataView(other.buffer).setUint32(56, 512, false);
+    new DataView(other.buffer).setUint32(64, 512, false);
     expect(() => new wasm.HowlClient(other)).toThrow(/256/);
     expect(() => new wasm.HowlClient(fixtureFile("sync-100-0.bin"))).toThrow(/params answer/);
   });
@@ -285,11 +292,11 @@ describe("vectors pinned from Howl's own wallet code", () => {
 /** The fixture's params answer as a set-2 node sends it: set id 2 and key-mask version 2. */
 function setTwoParams(): Uint8Array {
   const set1 = fixtureFile("params.bin");
-  // header, then entry bytes, rows per shard, ladder cap and lifetime: 56 + 14 bytes
-  const out = new Uint8Array(56 + 14 + 4 + 2);
-  out.set(set1.subarray(0, 56 + 14));
+  // header, then entry bytes, rows per shard, ladder cap and lifetime: 64 + 14 bytes
+  const out = new Uint8Array(64 + 14 + 4 + 2);
+  out.set(set1.subarray(0, 64 + 14));
   out[3] = 2;
-  out.set([0, 0, 0, 2, 0, 2], 56 + 14);
+  out.set([0, 0, 0, 2, 0, 2], 64 + 14);
   return out;
 }
 
@@ -306,7 +313,7 @@ describe("the private-read client on parameter set 2", () => {
       expect([...a.sessionBody().subarray(4, 6)]).toEqual([0, 2]);
       // each key carries its own mask seed
       expect(hex(a.sessionBody().subarray(6, 38))).not.toBe(hex(b.sessionBody().subarray(6, 38)));
-      expect([...a.sessionBody().subarray(0, 4)]).toEqual([0, 1, 0, 2]);
+      expect([...a.sessionBody().subarray(0, 4)]).toEqual([0, 2, 0, 2]);
       expect(hex(a.sessionBody())).toBe(hex(a.sessionBody()));
       expect(hex(a.sessionBody())).not.toBe(hex(b.sessionBody()));
       for (const [real, slots] of [
@@ -338,12 +345,12 @@ describe("the private-read client on parameter set 2", () => {
     // version 1, the mask every key shared, and a version past this client's
     for (const v of [1, 3]) {
       const other = params.slice();
-      other[56 + 14 + 5] = v;
+      other[64 + 14 + 5] = v;
       expect(() => new wasm.HowlClient(other)).toThrow(new RegExp(`key-mask version ${v}`));
     }
     const longer = new Uint8Array(params.length + 1);
     longer.set(params);
-    new DataView(longer.buffer).setUint32(56 + 14, 3, false);
+    new DataView(longer.buffer).setUint32(64 + 14, 3, false);
     expect(() => new wasm.HowlClient(longer)).toThrow(/key-mask version/);
     const client = new wasm.HowlClient(params);
     try {

@@ -10,9 +10,16 @@ the discovery table (one 256-byte `howl-note-v1` cell per tree leaf), and answer
   session key uploaded once (`POST /howl/v1/session`) or with the key carried in the request;
 - a **sync** read that returns the feed delta, the new upper nodes and the newest block in one answer.
 
-Every answer starts with the same 56-byte header: wire version, parameter-set id, route, and the tree
-state it was read from (leaf count, the chain block it reflects, the pool's root). One answer is read
-from one state, and a row the feed shows is a row a private read returns. The layouts are in
+Every answer starts with the same 64-byte header: wire version, parameter-set id, route, and the tree
+state it was read from (leaf count, the chain block it reflects, the root at that count, and the count
+the pool's newest saved root covers). One answer is read from one state, and a row the feed shows is a
+row a private read returns.
+
+The node reads leaves from the pool's `GenesisSeeded`, `NewNote` and `NewPrivateMemo` events and roots
+from `CheckpointSaved(root, leafCount)`, and checks every saved root against its own tree at that
+count. A pool that saves a root per insertion (`LeafInserted`) reads the same way, each one a root over
+`leafIndex + 1` leaves. A spend proves at a count the pool saved a root over, so wallets build paths at
+the header's saved count by default. The layouts are in
 `wire/src/lib.rs` and pinned by `wire/tests/layout.rs`; the tree arithmetic is `wire/src/tree.rs`.
 
 | Crate | What it holds |

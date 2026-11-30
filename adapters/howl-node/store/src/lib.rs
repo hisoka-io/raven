@@ -63,10 +63,11 @@ pub const MAX_LOG_BYTES: u64 = 1 << 20;
 pub const MAX_MARKS: usize = 256;
 
 const LEAF_BYTES: usize = 32;
-const SCHEME_TAG: &str = "howl-db1";
+// db2: the resume point and every mark carry the count the pool's newest saved root covers.
+const SCHEME_TAG: &str = "howl-db2";
 // Names the cell layout and the prefix rule: a directory written under another pair is refused.
 const ENCODER_LABEL: &str = "howl-note-v1+tag-low6";
-const SNAPSHOT_MAGIC: [u8; 16] = *b"HOWL-DB1-TAIL-01";
+const SNAPSHOT_MAGIC: [u8; 16] = *b"HOWL-DB2-TAIL-01";
 const SHARD_MAGIC: [u8; 8] = *b"HOWLSHRD";
 const SHARD_VERSION: u32 = 1;
 const SHARD_HEADER_BYTES: usize = 8 + 4 + 4 + 32;
@@ -188,6 +189,8 @@ pub struct Mark {
     pub hash: [u8; 32],
     /// Leaves in the table after the batch.
     pub leaf_count: u64,
+    /// Leaves the pool's newest saved root covered after the batch.
+    pub saved_leaf_count: u64,
 }
 
 /// One shard of the discovery table.
@@ -288,6 +291,7 @@ struct Cursor {
     final_block: Option<u64>,
     root: [u8; 32],
     frontier: [[u8; 32]; TREE_DEPTH],
+    saved_leaf_count: u64,
     block_hash: Option<[u8; 32]>,
 }
 
@@ -298,6 +302,7 @@ impl Cursor {
             final_block: checkpoint.final_block,
             root: checkpoint.root,
             frontier: checkpoint.frontier,
+            saved_leaf_count: checkpoint.saved_leaf_count,
             block_hash,
         }
     }
@@ -307,6 +312,7 @@ impl Cursor {
             block: self.final_block?,
             hash: self.block_hash?,
             leaf_count: self.leaf_count,
+            saved_leaf_count: self.saved_leaf_count,
         })
     }
 }
@@ -318,6 +324,7 @@ impl From<Cursor> for Checkpoint {
             final_block: cursor.final_block,
             root: cursor.root,
             frontier: cursor.frontier,
+            saved_leaf_count: cursor.saved_leaf_count,
         }
     }
 }
@@ -390,6 +397,7 @@ impl Table {
                 final_block: None,
                 root: [0u8; 32],
                 frontier: [[0u8; 32]; TREE_DEPTH],
+                saved_leaf_count: 0,
             },
             marks: Vec::new(),
         }

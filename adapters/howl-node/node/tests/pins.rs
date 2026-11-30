@@ -26,41 +26,41 @@ fn hex(bytes: &[u8]) -> String {
 const PINNED: [(&str, &str); 9] = [
     (
         "/howl/v1/params",
-        "47c144e937dd62769c92892c199acc69de0066f2d4bb78444e875235839a0d9c",
+        "00bf7ae8e576822ba929e2c75cc6f2b51ee8245df78afcde76658cddcbc7f10b",
     ),
     (
         "/howl/v1/prefixes?since=0",
-        "49a44d2ab56fbdfc5f57ba713e98e6a7c76a0904ad38534d9a2b18f8da4f2edc",
+        "22ae502da9f68f692736b0e3d92bd69db37d4b9ce012adb970320574cca39c93",
     ),
     (
         "/howl/v1/prefixes?since=150",
-        "939f311abfd55b30d2ca5bb1e95df34bf520537ab85b3ac35c7e63967ac17bc9",
+        "70bc5915f8ff248c0e43c3f16ed44ab6f3a295c0955dfc31cc1b8393e2bc1896",
     ),
     (
         "/howl/v1/block/0",
-        "75769077eb6fb0a94b116e5f616c188fbbc60f88242999f3103263bd54fbf83b",
+        "648c07a19c7999d2018723ba2bd4a6c78243113dd72eee76b1a191260a1b2e33",
     ),
     // Past the newest block: the stale answer.
     (
         "/howl/v1/block/1",
-        "984447469cff283a66b0b9ccc21f491dd67427f7aeef21304cdcd7670eb68014",
+        "c75c89ae2a705f49f25f731c4eee312faab28ccd72143281b777c3fd911bf208",
     ),
     (
         "/howl/v1/upper?since=0",
-        "b6c0471f1b3a5d03ff436b385fe587cd3504396cf3cac691a437915151e7a7bd",
+        "ee940ad16e38216fdcaa3a7dcfd6b2b466faf9c9c8f758d99beaf817e46cc1db",
     ),
     (
         "/howl/v1/sync?since=100&upper=0",
-        "6dc751b78d9b2a24800ba1efa0354be06413ee148253f3dc5eee86e6e687f49f",
+        "ba5992bab0bb314f284d6be36e9ac661c28623640cdd7c15542fa53b4e907ef3",
     ),
     // Leaves 150..160 of the newest block only; derived by hand from the fixture as well.
     (
         "/howl/v1/sync?since=160&upper=0&held=150",
-        "6162d1d9a6308ab76629bd699ee200481cae4d3b4a46de3d96d4f8117aa0e865",
+        "b8e231b4df6eae4097e5f001c3e3a4a26a07c5ee6b9b5edffd994956c4e4f27d",
     ),
     (
         "/howl/v1/prefixes?since=161",
-        "984447469cff283a66b0b9ccc21f491dd67427f7aeef21304cdcd7670eb68014",
+        "c75c89ae2a705f49f25f731c4eee312faab28ccd72143281b777c3fd911bf208",
     ),
 ];
 
@@ -139,17 +139,18 @@ async fn every_route_answers_the_pinned_bytes() {
     assert_eq!(
         hex(&sync[..HEADER_BYTES]),
         concat!(
-            "0001",
+            "0002",
             "0001",
             "05",
             "000000",
             "00000000000000a0",
             "0000000000000103",
-            "12358d4d451784661d995d7e51a0a4646b985d9eff0927ecf68903d4c810311e"
+            "12358d4d451784661d995d7e51a0a4646b985d9eff0927ecf68903d4c810311e",
+            "00000000000000a0"
         ),
-        "version 1, set 1, sync; 160 leaves after block 259 under the fixture's root"
+        "version 2, set 1, sync; 160 leaves after block 259 under the fixture's root, all 160 saved"
     );
-    assert_eq!(fixture.root[..], sync[24..HEADER_BYTES]);
+    assert_eq!(fixture.root[..], sync[24..56]);
     assert_eq!(
         (upload.len(), by_handle.len(), by_key.len(), response),
         (46_256, 15_501, 108_176, 9_870)
@@ -237,7 +238,7 @@ fn shard_0(fixture: &Fixture) -> Vec<u8> {
 }
 
 // An inline read of leaf 5 by the client of seed [9; 32]; equal above to the library's own bytes.
-const PINNED_SET_2_NOTES: &str = "d00d84c254cad0ecf4b87583573fe7778d865c8d37752e20710b0010cd80e2e2";
+const PINNED_SET_2_NOTES: &str = "0a49d396a4b1b8749fedea9303618f07c7f12bbd74f67961878b8acfeb5aedb3";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn set_2_answers_the_same_routes_under_its_own_id_and_reads_byte_exact() {
@@ -276,12 +277,13 @@ async fn set_2_answers_the_same_routes_under_its_own_id_and_reads_byte_exact() {
         ),
         (256, 2_048, 16, 3_600, &[0u8, 2][..])
     );
-    // Written out by hand: version 1, set 2, route 1, the fixture's state after block 259, then
-    // 256-byte cells, 2,048 rows, cap 16, an hour, key-mask version 2.
-    let mut by_hand = vec![0, 1, 0, 2, 1, 0, 0, 0];
+    // Written out by hand: version 2, set 2, route 1, the fixture's state after block 259 with
+    // every leaf saved, then 256-byte cells, 2,048 rows, cap 16, an hour, key-mask version 2.
+    let mut by_hand = vec![0, 2, 0, 2, 1, 0, 0, 0];
     by_hand.extend_from_slice(&fixture.leaf_count.to_be_bytes());
     by_hand.extend_from_slice(&259u64.to_be_bytes());
     by_hand.extend_from_slice(&fixture.root);
+    by_hand.extend_from_slice(&fixture.leaf_count.to_be_bytes());
     by_hand.extend_from_slice(&[
         0, 0, 1, 0, 0, 0, 8, 0, 0, 16, 0, 0, 0x0e, 0x10, 0, 0, 0, 2, 0, 2,
     ]);

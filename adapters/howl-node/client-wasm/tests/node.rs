@@ -21,7 +21,7 @@ use chain::Fixture;
 use howl_client_wasm::{
     decode_answer_rust, fold_path_rust, merkle_path_rust, tree_root_rust, HowlBatch, HowlClient,
 };
-use howl_indexer::{RawLog, TOPIC_LEAF_INSERTED};
+use howl_indexer::{RawLog, TOPIC_CHECKPOINT_SAVED, TOPIC_LEAF_INSERTED};
 use howl_node::engine::Engine;
 use howl_node::follow::{Follower, Step};
 use howl_node::http::{router, Served};
@@ -32,7 +32,7 @@ use howl_wire::{Answer, Body, Notes, LADDER};
 use raven_inspire::{PackingKeySource, SeededQueryBatch};
 use raven_inspire_session::SessionStoreLimits;
 use sha2::{Digest, Sha256};
-use support::{extend, fixture_tree, FakeChain, Http};
+use support::{extend, fixture_tree, scalar, FakeChain, Http, LeanTree};
 
 struct TestNode {
     follower: Follower<FakeChain>,
@@ -453,7 +453,7 @@ async fn sizes_on_the_wire() {
             answer.len(),
         ));
     }
-    // per slot 15,477 B up and 9,874 B down; 24 B of batch framing up, 58 B of header and
+    // per slot 15,477 B up and 9,874 B down; 24 B of batch framing up, 66 B of header and
     // count down; inline adds the 46,244 B key
     let expected: Vec<(usize, usize, usize, usize)> = LADDER
         .iter()
@@ -462,7 +462,7 @@ async fn sizes_on_the_wire() {
                 s,
                 24 + 15_477 * s,
                 24 + 46_244 + 15_477 * s,
-                56 + 2 + (4 + 9_870) * s,
+                64 + 2 + (4 + 9_870) * s,
             )
         })
         .collect();
@@ -615,13 +615,19 @@ async fn refusals() {
     );
 }
 
-/// `root at count i + 1` for every `LeafInserted`.
+/// Every root the pool saved in `logs`, by the count it covers: `LeafInserted(i)` covers
+/// `i + 1` leaves, `CheckpointSaved` names its count.
 fn chain_roots(pool: [u8; 20], logs: &[RawLog]) -> HashMap<u64, [u8; 32]> {
+    let count = |word: &[u8]| u64::from_be_bytes(word[24..32].try_into().expect("8"));
     logs.iter()
-        .filter(|log| log.address == pool && log.topics.first() == Some(&TOPIC_LEAF_INSERTED))
-        .map(|log| {
-            let index = u64::from_be_bytes(log.topics[1][24..].try_into().expect("8"));
-            (index + 1, log.data[32..64].try_into().expect("32"))
+        .filter(|log| log.address == pool)
+        .filter_map(|log| match log.topics.first() {
+            Some(&TOPIC_LEAF_INSERTED) => Some((
+                count(&log.topics[1]) + 1,
+                log.data[32..64].try_into().expect("32"),
+            )),
+            Some(&TOPIC_CHECKPOINT_SAVED) => Some((count(&log.data), log.topics[1])),
+            _ => None,
         })
         .collect()
 }
@@ -634,7 +640,16 @@ async fn paths_from_the_routes_fold_to_the_chain_root_at_chosen_counts() {
     let mut logs = fixture.logs.clone();
     logs.extend(ext.logs);
     leaves.extend(ext.leaves);
-    let roots = chain_roots(fixture.pool, &logs);
+    // Roots at block ends are the pool's; every other count's is the reference tree's, which
+    // agrees with each one the pool saved.
+    let mut reference = LeanTree::default();
+    let roots: HashMap<u64, [u8; 32]> = (1u64..)
+        .zip(&leaves)
+        .map(|(n, leaf)| (n, reference.insert(scalar(leaf))))
+        .collect();
+    for (n, saved) in chain_roots(fixture.pool, &logs) {
+        assert_eq!(roots[&n], saved, "the pool's root at {n}");
+    }
     let total = leaves.len() as u64;
     assert!(total > 5 * BLOCK_LEAVES);
 
@@ -776,7 +791,7 @@ async fn the_package_fixture_answers_are_what_the_node_serves() {
 }
 
 fn set_2_batch_of(body: &[u8]) -> howl_wire::P16Batch {
-    assert_eq!(body[..4], [0, 1, 0, 2], "version 1, set 2");
+    assert_eq!(body[..4], [0, 2, 0, 2], "version 2, set 2");
     howl_wire::P16Batch::decode(&body[4..]).expect("set-2 batch decodes")
 }
 
@@ -834,7 +849,7 @@ async fn set_2_sizes_on_the_wire_and_one_key_per_client() {
         ));
     }
     // per slot 7,460 B up (shard and query) and 9,212 B down; 15 B of batch framing up by
-    // handle, 15,401 B of framing and key with the key inline; 58 B of header and count down
+    // handle, 15,401 B of framing and key with the key inline; 66 B of header and count down
     let expected: Vec<(usize, usize, usize, usize)> = LADDER
         .iter()
         .map(|&s| {
@@ -842,7 +857,7 @@ async fn set_2_sizes_on_the_wire_and_one_key_per_client() {
                 s,
                 15 + 7_460 * s,
                 4 + 1 + 15_394 + 2 + 7_460 * s,
-                56 + 2 + (4 + 9_208) * s,
+                64 + 2 + (4 + 9_208) * s,
             )
         })
         .collect();

@@ -6,7 +6,9 @@
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
-use howl_indexer::{TOPIC_LEAF_INSERTED, TOPIC_NEW_NOTE};
+use howl_indexer::{
+    TOPIC_CHECKPOINT_SAVED, TOPIC_GENESIS_SEEDED, TOPIC_LEAF_INSERTED, TOPIC_NEW_NOTE,
+};
 use howl_node::chain::{unhex, RpcChain};
 use howl_node::check::{check, Expect, Finding};
 use serde_json::{json, Value};
@@ -26,6 +28,10 @@ enum Fault {
     PrunedLogs,
     Unfiltered,
     NoPool,
+    /// A pool that saved a root per insertion.
+    OldPool,
+    /// The genesis leaf without the root the pool saved over it.
+    RootDropped,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -110,10 +116,14 @@ async fn endpoint(State(fault): State<Fault>, Json(request): Json<Value>) -> Jso
             if fault == Fault::PrunedLogs && from < HEAD - 128 {
                 return error("history has been pruned for this block");
             }
-            let mut logs = vec![
-                log(DEPLOYED, TOPIC_LEAF_INSERTED, POOL),
-                log(DEPLOYED + 1, TOPIC_NEW_NOTE, POOL),
-            ];
+            let root = match fault {
+                Fault::OldPool => vec![log(DEPLOYED, TOPIC_LEAF_INSERTED, POOL)],
+                Fault::RootDropped => Vec::new(),
+                _ => vec![log(DEPLOYED, TOPIC_CHECKPOINT_SAVED, POOL)],
+            };
+            let mut logs = root;
+            logs.push(log(DEPLOYED, TOPIC_GENESIS_SEEDED, POOL));
+            logs.push(log(DEPLOYED + 1, TOPIC_NEW_NOTE, POOL));
             if fault == Fault::Unfiltered {
                 logs.push(log(DEPLOYED + 2, [0x77; 32], [0x22; 20]));
             }
@@ -169,9 +179,16 @@ async fn a_usable_endpoint_passes_every_check() {
         logs.starts_with("blocks 1000..="),
         "halved to the range cap: {logs}"
     );
-    assert!(
-        findings[5].detail.contains("LeafInserted") && findings[5].detail.contains("NewNote"),
+    assert_eq!(
+        findings[5].detail, "present: CheckpointSaved, GenesisSeeded, NewNote",
         "{findings:?}"
+    );
+
+    let old = run(Fault::OldPool).await;
+    assert_eq!(failed(&old), Vec::<&str>::new(), "{old:?}");
+    assert_eq!(
+        old[5].detail,
+        "present: LeafInserted, GenesisSeeded, NewNote"
     );
 }
 
@@ -187,6 +204,7 @@ async fn each_endpoint_fault_fails_the_check_that_names_it() {
         (Fault::PrunedLogs, vec!["logs_from_deployment"]),
         (Fault::Unfiltered, vec!["event_filter"]),
         (Fault::NoPool, vec!["call_by_hash", "state_at_walk_depth"]),
+        (Fault::RootDropped, vec!["event_filter"]),
     ] {
         let findings = run(fault).await;
         assert_eq!(failed(&findings), names, "{fault:?}: {findings:?}");

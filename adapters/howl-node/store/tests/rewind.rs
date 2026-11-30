@@ -79,12 +79,14 @@ fn a_rewind_into_a_sealed_shard_is_durable_and_the_table_grows_again() {
             Mark {
                 block: 100,
                 hash: a[0].1,
-                leaf_count: 700
+                leaf_count: 700,
+                saved_leaf_count: 688,
             },
             Mark {
                 block: 101,
                 hash: a[1].1,
-                leaf_count: 1_600
+                leaf_count: 1_600,
+                saved_leaf_count: 1_600,
             },
         ]
     );
@@ -102,6 +104,7 @@ fn a_rewind_into_a_sealed_shard_is_durable_and_the_table_grows_again() {
         "the rewind survives a restart"
     );
     assert_eq!(store.marks(), reference.0.marks());
+    assert_eq!(store.resume_point(), keep);
 
     for (made, hash) in &b[2..] {
         store.append_at(made, *hash).expect("append");
@@ -127,6 +130,7 @@ fn a_rewind_to_nothing_empties_the_table() {
         final_block: None,
         root: [0u8; 32],
         frontier: [[0u8; 32]; howl_indexer::TREE_DEPTH],
+        saved_leaf_count: 0,
     };
     store.rewind(&empty).expect("rewind");
     drop(store);

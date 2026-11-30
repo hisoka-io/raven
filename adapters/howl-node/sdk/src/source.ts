@@ -46,6 +46,8 @@ export interface SyncSnapshot {
   readonly leafCount: number;
   readonly block: number;
   readonly root: Uint8Array;
+  /** Leaves the pool's newest saved root covered then; 0 when absent, until the next sync. */
+  readonly savedLeafCount?: number;
 }
 
 export interface RavenHowlSourceOptions<F> {
@@ -73,6 +75,11 @@ export interface TagPrefixSegment {
 export interface SyncResult extends AnswerState {
   /** The pool's root at `leafCount`, checked against the client's own tree. */
   readonly root: Uint8Array;
+  /**
+   * Leaves the pool's newest saved root covers, as the node states it: the count a spend proves
+   * at. A note at or past it has no path to a root the pool knows yet.
+   */
+  readonly savedLeafCount: number;
   /** Feed rows downloaded by this sync. */
   readonly rowsAdded: number;
   /**
@@ -144,9 +151,9 @@ function equal(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
-// Answer header: version and set [0, 4), route and zeros [4, 8), then leaf count, block and
-// root [8, 56), which move with the chain.
-const HEADER_BYTES = 56;
+// Answer header: version and set [0, 4), route and zeros [4, 8), then leaf count, block, root
+// and saved count [8, 64), which move with the chain.
+const HEADER_BYTES = 64;
 const HEADER_STATE_START = 8;
 
 /**
@@ -203,7 +210,7 @@ export class RavenHowlSource<F> {
   readonly #feed: PrefixFeed;
   readonly #feedView: FeedView;
   readonly #tree: HowlTreeHandle;
-  #state: { leafCount: number; block: number; root: Uint8Array };
+  #state: { leafCount: number; block: number; root: Uint8Array; savedLeafCount: number };
   #params: Uint8Array | null = null;
   #session: HowlClientHandle | null = null;
   #noSeatUntil = 0;
@@ -239,7 +246,7 @@ export class RavenHowlSource<F> {
       matches: (tags: readonly Uint8Array[], from?: number) => feed.matches(tags, from),
     });
     this.#tree = new this.#wasm.HowlTree();
-    this.#state = { leafCount: 0, block: 0, root: new Uint8Array(32) };
+    this.#state = { leafCount: 0, block: 0, root: new Uint8Array(32), savedLeafCount: 0 };
     if (s !== undefined) {
       if (this.#feed.length > s.leafCount) {
         throw new RangeError(`snapshot holds ${this.#feed.length} rows for ${s.leafCount} leaves`);
@@ -250,12 +257,20 @@ export class RavenHowlSource<F> {
       });
       const root = protocol("snapshot", () => this.#tree.root(s.leafCount));
       if (!equal(root, s.root)) throw new RangeError("snapshot leaves do not hash to its root");
-      this.#state = { leafCount: s.leafCount, block: s.block, root: s.root.slice() };
+      const saved = s.savedLeafCount ?? 0;
+      if (!Number.isInteger(saved) || saved < 0 || saved > s.leafCount) {
+        throw new RangeError(`snapshot names ${saved} saved leaves of ${s.leafCount}`);
+      }
+      this.#state = { leafCount: s.leafCount, block: s.block, root: s.root.slice(), savedLeafCount: saved };
     }
   }
 
-  /** The verified tree: leaf count, chain block and root. The feed may end before it until a sync completes. */
-  get state(): AnswerState & { readonly root: Uint8Array } {
+  /**
+   * The verified tree: leaf count, chain block and root, and the count the pool's newest saved
+   * root covers, which `merkleWitness` builds at by default. The feed may end before it until a
+   * sync completes.
+   */
+  get state(): AnswerState & { readonly root: Uint8Array; readonly savedLeafCount: number } {
     return { ...this.#state, root: this.#state.root.slice() };
   }
 
@@ -281,6 +296,7 @@ export class RavenHowlSource<F> {
       leafCount: this.#state.leafCount,
       block: this.#state.block,
       root: this.#state.root.slice(),
+      savedLeafCount: this.#state.savedLeafCount,
     };
   }
 
@@ -377,7 +393,12 @@ export class RavenHowlSource<F> {
     this.#suspect!.readTo = null;
     this.#feed.truncate(at);
     this.#tree.truncate(at);
-    this.#state = { leafCount: at, block: this.#state.block, root: this.#tree.root(at) };
+    this.#state = {
+      leafCount: at,
+      block: this.#state.block,
+      root: this.#tree.root(at),
+      savedLeafCount: Math.min(this.#state.savedLeafCount, at),
+    };
     this.#occurrences.clear();
     for (const [p, cell] of this.#cells) if (!this.#suspect!.cells.has(p)) this.#suspect!.cells.set(p, cell);
     this.#cells.clear();
@@ -567,7 +588,7 @@ export class RavenHowlSource<F> {
       }
       const resent = Math.min(this.#feed.length, a.next) - a.base;
       this.#feed.append(this.#feed.length, a.rows.subarray(resent * TAG_PREFIX_BYTES));
-      this.#state = { leafCount: n, block: a.block, root: a.root };
+      this.#state = { leafCount: n, block: a.block, root: a.root, savedLeafCount: a.savedLeafCount };
       applied = null;
       if (a.next === n) {
         await this.#settle();
@@ -575,6 +596,7 @@ export class RavenHowlSource<F> {
           leafCount: n,
           block: a.block,
           root: a.root.slice(),
+          savedLeafCount: a.savedLeafCount,
           rowsAdded: this.#feed.length - Math.min(startRows, rewoundTo ?? startRows),
         };
         return rewoundTo === undefined ? result : { ...result, rewoundTo };
@@ -856,9 +878,11 @@ export class RavenHowlSource<F> {
   }
 
   /**
-   * The path of `leafIndex` in the tree of the first `leafCount` leaves (default: the newest
-   * verified count), built from the verified tree and checked by folding it. Its `block` is
-   * that of the newest verified state, whatever `leafCount` is asked for.
+   * The path of `leafIndex` in the tree of the first `leafCount` leaves, built from the verified
+   * tree and checked by folding it. By default it is built at `state.savedLeafCount`, the count
+   * of the pool's newest saved root, which is the only count a fresh spend proves at; a leaf at or
+   * past it syncs once and then throws `NotCheckpointed` until the pool saves a root over it. Its
+   * `block` is that of the newest verified state, whatever `leafCount` is asked for.
    */
   merkleWitness(leafIndex: number, leafCount?: number): Promise<MerkleWitness<F>> {
     return this.#exclusive(() => this.#merkleWitness(leafIndex, leafCount));
@@ -866,8 +890,10 @@ export class RavenHowlSource<F> {
 
   async #merkleWitness(leafIndex: number, leafCount?: number): Promise<MerkleWitness<F>> {
     checkPosition(leafIndex, "leaf index");
-    if (this.#state.leafCount === 0 || (leafCount ?? 0) > this.#state.leafCount) await this.#sync();
-    const n = leafCount ?? this.#state.leafCount;
+    const unsaved = (): boolean => leafCount === undefined && leafIndex >= this.#state.savedLeafCount;
+    if (this.#state.leafCount === 0 || (leafCount ?? 0) > this.#state.leafCount || unsaved()) await this.#sync();
+    if (unsaved()) throw this.#notCheckpointed(leafIndex);
+    const n = leafCount ?? this.#state.savedLeafCount;
     checkPosition(n, "leaf count");
     if (leafIndex >= n || n > this.#state.leafCount) {
       throw new RangeError(`leaf ${leafIndex} at count ${n}: the verified tree holds ${this.#state.leafCount}`);
@@ -897,6 +923,16 @@ export class RavenHowlSource<F> {
       root: this.#field.fromBytes(root),
       leaf: this.#field.fromBytes(leaf),
     };
+  }
+
+  #notCheckpointed(leafIndex: number): HowlError {
+    const { leafCount, block, savedLeafCount } = this.#state;
+    return new HowlError(
+      "NotCheckpointed",
+      `leaf ${leafIndex} is past the pool's newest saved root, over ${savedLeafCount} of ${leafCount} leaves: ` +
+        "no path to it folds to a root the pool knows until the pool's next checkpoint",
+      { state: { leafCount, block } },
+    );
   }
 
   /**

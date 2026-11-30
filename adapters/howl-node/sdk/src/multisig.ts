@@ -345,8 +345,9 @@ export interface SigningSession<F> {
 
 /**
  * Coordinator: the session for spending the notes at `leafIndices`, with every path at one count
- * (default: the newest verified, read once). The witnesses are those the proof takes; the root
- * must still be confirmed on chain (`isKnownRoot`) before proving.
+ * (default: the count of the pool's newest saved root, read once after a sync; a note at or past
+ * it is `NotCheckpointed`). The witnesses are those the proof takes; the root must still be
+ * confirmed on chain (`isKnownRoot`) before proving.
  */
 export async function openSigningSession<F>(
   source: Pick<RavenHowlSource<F>, "merkleWitness" | "sync" | "state">,
@@ -358,7 +359,16 @@ export async function openSigningSession<F>(
   let n = leafCount;
   if (n === undefined) {
     await source.sync();
-    n = source.state.leafCount;
+    const { savedLeafCount, leafCount: held, block } = source.state;
+    const past = leafIndices.find((i) => i >= savedLeafCount);
+    if (past !== undefined) {
+      throw new HowlError(
+        "NotCheckpointed",
+        `leaf ${past} is past the pool's newest saved root, over ${savedLeafCount} of ${held} leaves`,
+        { state: { leafCount: held, block } },
+      );
+    }
+    n = savedLeafCount;
   }
   const witnesses: MerkleWitness<F>[] = [];
   for (const i of leafIndices) witnesses.push(await source.merkleWitness(i, n));

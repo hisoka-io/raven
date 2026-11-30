@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fixture, type FixtureLog } from "./fixture.js";
+import { fixture, insertsLeaf, type FixtureLog } from "./fixture.js";
 
 const EMITTER =
   "0x3660041460715760003560001a806020026001018036038082600037905081600114603b5781600214604457816003" +
@@ -30,9 +30,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const countAfter: number[] = (() => {
   let running = 0;
   return fixture.blocks.map((b) => {
-    running += b.logs.filter(
-      (l) => l.address.toLowerCase() === fixture.pool.toLowerCase() && l.topics[0] === fixture.topics.LeafInserted,
-    ).length;
+    running += b.logs.filter(insertsLeaf).length;
     return running;
   });
 })();

@@ -100,6 +100,7 @@ pub struct HowlAnswer {
     leaf_count: u64,
     block: u64,
     root: Vec<u8>,
+    saved_leaf_count: u64,
     base: u64,
     next: u64,
     rows: Vec<u8>,
@@ -141,6 +142,11 @@ impl HowlAnswer {
     #[wasm_bindgen(getter)]
     pub fn root(&self) -> Vec<u8> {
         self.root.clone()
+    }
+    /// Leaves the pool's newest saved root covers, at most `leafCount`.
+    #[wasm_bindgen(getter, js_name = savedLeafCount)]
+    pub fn saved_leaf_count(&self) -> f64 {
+        self.saved_leaf_count as f64
     }
     /// First feed position carried.
     #[wasm_bindgen(getter)]
@@ -333,6 +339,7 @@ pub fn decode_answer(bytes: &[u8]) -> Result<HowlAnswer, JsValue> {
         leaf_count: answer.leaf_count,
         block: answer.block,
         root: answer.root.to_vec(),
+        saved_leaf_count: answer.saved_leaf_count,
         ..HowlAnswer::default()
     };
     let segment = |s: howl_wire::PrefixSegment, out: &mut HowlAnswer| {

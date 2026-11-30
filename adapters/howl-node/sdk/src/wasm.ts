@@ -11,6 +11,7 @@ export interface HowlAnswerView {
   readonly leafCount: number;
   readonly block: number;
   readonly root: Uint8Array;
+  readonly savedLeafCount: number;
   readonly base: number;
   readonly next: number;
   readonly rows: Uint8Array;
@@ -113,6 +114,7 @@ export interface Answer {
   readonly leafCount: number;
   readonly block: number;
   readonly root: Uint8Array;
+  readonly savedLeafCount: number;
   readonly base: number;
   readonly next: number;
   readonly rows: Uint8Array;
@@ -134,6 +136,7 @@ export function decode(wasm: HowlWasm, bytes: Uint8Array): Answer {
       leafCount: view.leafCount,
       block: view.block,
       root: view.root,
+      savedLeafCount: view.savedLeafCount,
       base: view.base,
       next: view.next,
       rows: view.rows,

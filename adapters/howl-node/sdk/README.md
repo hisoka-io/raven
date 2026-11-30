@@ -50,7 +50,7 @@ const records = await source.fetchNotes(matches.map((m) => m.position));
 // after opening a record and recomputing its commitment, with no request:
 const check = await source.confirmNote(records[0], commitment); // "confirmed" | "unconfirmed"
 // at spend time:
-const witness = await source.merkleWitness(records[0].leafIndex); // or (index, leafCount)
+const witness = await source.merkleWitness(records[0].leafIndex); // at state.savedLeafCount, or (index, leafCount)
 // witness.leaf must equal the commitment; confirmNote now answers "confirmed" or refuses
 ```
 
@@ -72,14 +72,14 @@ counter reconcile) use `matches(tags)` or the `feed` view of the synced rows, an
 
 | Method | What it does |
 |---|---|
-| `sync()` | pulls the new feed rows, the new upper nodes and the newest block, reading a short tail of the feed and the block again (96 bytes plus at most 2,394 when nothing is new); checks the root; reports `rewoundTo` after a reorganisation |
+| `sync()` | pulls the new feed rows, the new upper nodes and the newest block, reading a short tail of the feed and the block again (104 bytes plus at most 2,394 when nothing is new); checks the root; reports `savedLeafCount`, the count of the pool's newest saved root, and `rewoundTo` after a reorganisation |
 | `matches(tags, from?)` | positions whose feed row equals a tag's low six bytes |
 | `feed` | read-only view of the synced feed rows: `length`, `bytes()`, `matches(prefixTags, from?)` |
 | `fetchNotes(positions)` | private read, one record per position in request order, batches of up to the node's ladder cap; position 0 (the genesis filler) is refused; a position at or past `state.leafCount` takes a slot like any other and answers a record that opens to nothing (`commitmentPrefix` all zero), so sync and ask again |
 | `confirmNote(record, commitment)` | checks a recomputed commitment against the record's prefix and, when the client holds the note's block, the verified tree's leaf at its position; sends no request; `"unconfirmed"` otherwise, including a position at or past `state.leafCount` |
 | `fetchTagPrefixes(since)` | one feed segment as served |
 | `fetchLeafBlock(b)` | the leaves of block `b`; call it at spend time, not at discovery |
-| `merkleWitness(index, leafCount?)` | siblings from level 0 up, the root at that count, folded and checked; its `block` is the newest verified block, not the block at that count |
+| `merkleWitness(index, leafCount?)` | siblings from level 0 up, the root at that count, folded and checked; by default at `state.savedLeafCount`, the only count whose root the pool knows for a fresh spend; a note at or past it syncs once, then throws `NotCheckpointed` until the pool saves a root over it; its `block` is the newest verified block, not the block at that count |
 | `snapshot()` | what a wallet stores to resume: feed rows, upper nodes, newest block, state |
 
 A key is built under a secret drawn inside the wasm when a client is created, and never under
@@ -218,7 +218,7 @@ does not reach (`count`). The root must still be known on chain before proving.
 | Feed | 6 per leaf | 6 per leaf |
 | Session key upload (once per session) | 46,256 | 15,398 |
 | Private read, per slot of a batch, session mode | 15,477 up, 9,874 down | 7,460 up, 9,212 down |
-| Batch framing | 24 up, 58 down | 15 up, 58 down |
+| Batch framing | 24 up, 66 down | 15 up, 66 down |
 | Key carried inline | 46,244 more per request | 15,386 more per request |
 
 ## Develop

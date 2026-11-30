@@ -74,14 +74,32 @@ export function walletTags(wallet: FixtureWallet): Uint8Array[] {
   return [...wallet.self_keys, ...wallet.incoming_keys].filter((k) => k.even_y).map((k) => unhex(k.x));
 }
 
-/** `root at count i + 1` from every `LeafInserted` of the fixture. */
-export function chainRoots(): Map<number, string> {
+/** `keccak256("CheckpointSaved(bytes32,uint256)")`: the root a lazily saving pool logs. */
+export const CHECKPOINT_SAVED = "0x777fd405c816e73ab056db9927580ec91c5dcf3f8b18ff4b12af25af19ede631";
+
+/** Whether `log` is one of the pool's and inserts a leaf. */
+export function insertsLeaf(log: FixtureLog): boolean {
+  const t = fixture.topics;
+  return (
+    log.address.toLowerCase() === fixture.pool.toLowerCase() &&
+    log.topics[0] !== undefined &&
+    [t.GenesisSeeded, t.NewNote, t.NewPrivateMemo].includes(log.topics[0])
+  );
+}
+
+/**
+ * Every root the fixture's pool saved, hex, by the count it covers: `LeafInserted(i)` covers
+ * `i + 1` leaves, `CheckpointSaved` names its count.
+ */
+export function chainRoots(blocks: readonly { logs: readonly FixtureLog[] }[] = fixture.blocks): Map<number, string> {
   const roots = new Map<number, string>();
-  for (const block of fixture.blocks) {
+  for (const block of blocks) {
     for (const log of block.logs) {
-      if (log.topics[0] !== fixture.topics.LeafInserted) continue;
-      const index = Number(BigInt(log.topics[1]!));
-      roots.set(index + 1, log.data.slice(2 + 64, 2 + 128));
+      if (log.topics[0] === fixture.topics.LeafInserted) {
+        roots.set(Number(BigInt(log.topics[1]!)) + 1, log.data.slice(2 + 64, 2 + 128));
+      } else if (log.topics[0] === CHECKPOINT_SAVED) {
+        roots.set(Number(BigInt(log.data)), log.topics[1]!.slice(2));
+      }
     }
   }
   return roots;

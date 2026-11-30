@@ -536,6 +536,8 @@ pub struct View {
     pub block: u64,
     /// The pool's root at `leaf_count`.
     pub root: [u8; 32],
+    /// Leaves the pool's newest saved root covers.
+    pub saved_leaf_count: u64,
     segments: Vec<Arc<[u8]>>,
     blocks: Vec<Arc<[u8]>>,
     upper: Arc<[Node]>,
@@ -552,6 +554,7 @@ impl View {
             leaf_count: self.leaf_count,
             block: self.block,
             root: self.root,
+            saved_leaf_count: self.saved_leaf_count,
             body,
         }
     }
@@ -795,6 +798,7 @@ impl Engine {
             leaf_count: n,
             block: resume.final_block.unwrap_or(0),
             root: resume.root,
+            saved_leaf_count: resume.saved_leaf_count,
             segments,
             blocks,
             upper: Arc::from(upper),

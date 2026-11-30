@@ -112,7 +112,7 @@ describe.skipIf(!live)("a source across a restart of its node", () => {
           if (path !== "/howl/v1/params" || !changes || paramsRead++ === 0) return ex;
           // every later params answer names other serving material: here another session lifetime
           const body = ex.body.slice();
-          body[69]! ^= 0x01;
+          body[77]! ^= 0x01;
           return { status: ex.status, body };
         },
         post: async (path, body) =>

@@ -73,7 +73,7 @@ describe("a pool past one feed segment", () => {
     ]);
     // the rows and leaves between the rounded cursor and the held count come again
     const resent = LEAVES - g(LEAVES);
-    expect(transport.down.slice(mark)).toEqual([56 + 16 + resent * 6 + 16 + 8 + resent * 32]);
+    expect(transport.down.slice(mark)).toEqual([64 + 16 + resent * 6 + 16 + 8 + resent * 32]);
     expect([idle.leafCount, idle.rowsAdded, hex(idle.root)]).toEqual([LEAVES, 0, hex(pool.root)]);
   });
 
@@ -94,7 +94,7 @@ describe("a pool past one feed segment", () => {
       expect([result.leafCount, result.rowsAdded, hex(result.root)]).toEqual([grown.count, 300, hex(grown.root)]);
       const resent = LEAVES - g(LEAVES);
       const leavesSent = "ignoresHeld" in node ? grown.count - newestStart : 300 + resent;
-      expect(transport.down).toEqual([56 + 16 + (300 + resent) * 6 + 16 + 8 + leavesSent * 32]);
+      expect(transport.down).toEqual([64 + 16 + (300 + resent) * 6 + 16 + 8 + leavesSent * 32]);
     }
     // A node that leaves out a leaf the client does not hold is refused.
     const lying = new RavenHowlSource({

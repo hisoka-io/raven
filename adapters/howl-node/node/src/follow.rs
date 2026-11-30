@@ -18,13 +18,15 @@
 //! zero. Deeper ranges are checked by reading the final block's hash before the logs and on both
 //! sides of the table's own check, and every log of the final block must carry that hash. Their
 //! count is not read: that needs the state of an old block, which a pruned endpoint no longer has.
-//! Every leaf must still follow the table's last and reproduce its logged root, and the first
-//! walked step checks the total count, so a deep range that dropped leaves is refused when the next
-//! leaf or that count arrives. Until then the table serves fewer leaves than the chain holds at the
-//! block it names: a load-balanced endpoint whose logs come from a replica more than the walk depth
-//! behind can cause that. A leaf whose logged root the table cannot reproduce, or that does not
-//! follow the table's last, means the table's rows are not the chain's even where the hashes agree,
-//! and the table goes back one more mark; so does a count refused twice at the same block.
+//! Every leaf must still follow the table's last and every root the pool saved must be the table's
+//! at its count, and the first walked step checks the total count, so a deep range that dropped
+//! leaves is refused when the next leaf, root or that count arrives. Until then the table serves
+//! fewer leaves than the chain holds at the block it names: a load-balanced endpoint whose logs
+//! come from a replica more than the walk depth behind can cause that. A saved root the table
+//! cannot reproduce, one over fewer leaves than the table holds, or a leaf that does not follow the
+//! table's last, means the table's rows are not the chain's even where the hashes agree, and the
+//! table goes back one more mark; so does a count, or a root over leaves the read did not give,
+//! refused twice at the same block.
 //!
 //! A read covers as many blocks as fitted one batch of [`MAX_BATCH_ROWS`] leaves last time,
 //! doubling while it holds less than half of one, and is cut at the last block that fits before
@@ -37,7 +39,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 
 use howl_indexer::{
-    Checkpoint, IndexError, Indexer, IndexerConfig, RawLog, TOPIC_LEAF_INSERTED, TREE_DEPTH,
+    Checkpoint, IndexError, Indexer, IndexerConfig, RawLog, TOPIC_GENESIS_SEEDED, TOPIC_NEW_NOTE,
+    TOPIC_NEW_PRIVATE_MEMO, TREE_DEPTH,
 };
 use howl_store::{Mark, NoteStore, StoreError, MAX_BATCH_ROWS};
 use howl_wire::tree::{block_node, Node, TreeError, TreeView, BLOCK_LEAVES};
@@ -128,7 +131,9 @@ fn fit(pool: [u8; 20], from: u64, to: u64, logs: &[BlockLog]) -> (u64, bool) {
         let log = &logged.log;
         if log.address == pool
             && (from..=to).contains(&log.block_number)
-            && log.topics.first() == Some(&TOPIC_LEAF_INSERTED)
+            && log.topics.first().is_some_and(|topic| {
+                [TOPIC_GENESIS_SEEDED, TOPIC_NEW_NOTE, TOPIC_NEW_PRIVATE_MEMO].contains(topic)
+            })
         {
             *per_block.entry(log.block_number).or_insert(0usize) += 1;
         }
@@ -279,10 +284,12 @@ impl<C: Chain> Follower<C> {
                 let walk_back = match e {
                     // The chain's tree does not continue the table's: rows below the newest
                     // mark belong to another fork, whatever the hashes say.
-                    IndexError::RootMismatch { .. } | IndexError::LeafOutOfOrder { .. } => true,
+                    IndexError::RootMismatch { .. }
+                    | IndexError::LeafOutOfOrder { .. }
+                    | IndexError::CheckpointBehind { .. } => true,
                     // Once may be a log index trailing its state; twice at the same block
                     // is the table disagreeing with the chain.
-                    IndexError::LeafCountMismatch { .. } => {
+                    IndexError::LeafCountMismatch { .. } | IndexError::CheckpointAhead { .. } => {
                         self.refused.replace(from) == Some(from)
                     }
                     _ => false,
@@ -559,9 +566,11 @@ impl<C: Chain> Follower<C> {
     fn back_to(&mut self, mark: Option<Mark>) -> Result<Step, FollowError> {
         let held = self.store.leaf_count();
         let to = match mark {
-            Some(mark) => self.checkpoint_at(mark.leaf_count, Some(mark.block))?,
+            Some(mark) => {
+                self.checkpoint_at(mark.leaf_count, mark.saved_leaf_count, Some(mark.block))?
+            }
             // Deeper than every mark: index the pool again from its deployment.
-            None => self.checkpoint_at(0, None)?,
+            None => self.checkpoint_at(0, 0, None)?,
         };
         self.store.rewind(&to)?;
         self.recent
@@ -577,8 +586,14 @@ impl<C: Chain> Follower<C> {
         })
     }
 
-    /// Where an indexer stood after the first `n` leaves, at `block`.
-    fn checkpoint_at(&self, n: u64, block: Option<u64>) -> Result<Checkpoint, FollowError> {
+    /// Where an indexer stood after the first `n` leaves, `saved` of them under a saved root,
+    /// at `block`.
+    fn checkpoint_at(
+        &self,
+        n: u64,
+        saved: u64,
+        block: Option<u64>,
+    ) -> Result<Checkpoint, FollowError> {
         let tail = self
             .store
             .leaf_block(u32::try_from(n.saturating_sub(1) / BLOCK_LEAVES).unwrap_or(u32::MAX));
@@ -598,6 +613,7 @@ impl<C: Chain> Follower<C> {
             final_block: block,
             root,
             frontier,
+            saved_leaf_count: saved,
         })
     }
 }

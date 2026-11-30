@@ -80,6 +80,8 @@ pub fn batch(first: u64, count: usize, block: u64) -> Batch {
             final_block: Some(block),
             root: word(leaf_count, 10),
             frontier: [word(leaf_count, 11); TREE_DEPTH],
+            // As a lazily saved pool leaves it: the root over the last full 16.
+            saved_leaf_count: leaf_count - leaf_count % 16,
         },
         held_back: 0,
     }

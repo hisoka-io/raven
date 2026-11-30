@@ -23,9 +23,12 @@ export class Pool {
   readonly rows: Uint8Array;
   readonly upper: Uint8Array;
   readonly root: Uint8Array;
+  /** Leaves the pool's newest saved root covers, as every answer's header states it. */
+  savedLeafCount: number;
 
   /** `count` random leaves after those of `base`, when given. */
   constructor(readonly count: number, planted: Map<number, Uint8Array>, base?: Pool) {
+    this.savedLeafCount = count;
     this.leaves = new Uint8Array(randomBytes(count * 32));
     for (let i = 0; i < count; i++) this.leaves[i * 32]! &= 0x0f;
     this.rows = new Uint8Array(randomBytes(count * 6));
@@ -43,7 +46,18 @@ export class Pool {
   }
 
   #answer(kind: number, body: number[] | Uint8Array[]): Uint8Array {
-    const head = [...u16(1), ...u16(1), kind, 0, 0, 0, ...u64(this.count), ...u64(CHAIN_BLOCK), ...this.root];
+    const head = [
+      ...u16(2),
+      ...u16(1),
+      kind,
+      0,
+      0,
+      0,
+      ...u64(this.count),
+      ...u64(CHAIN_BLOCK),
+      ...this.root,
+      ...u64(this.savedLeafCount),
+    ];
     const parts: Uint8Array[] = [Uint8Array.from(head)];
     for (const part of body) parts.push(part instanceof Uint8Array ? part : Uint8Array.from([part]));
     const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));

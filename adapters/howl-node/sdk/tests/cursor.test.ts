@@ -42,7 +42,7 @@ describe("the sync cursor", () => {
         expect(Number(m[1]) % SYNC_CURSOR_GRANULE, path).toBe(0);
         expect(Number(m[2] ?? 0) % SYNC_CURSOR_GRANULE, path).toBe(0);
       }
-      const extra = state.down[mark]! - (56 + 16 + 16 + 8);
+      const extra = state.down[mark]! - (64 + 16 + 16 + 8);
       expect(extra).toBe((pool.count % SYNC_CURSOR_GRANULE) * (6 + 32));
       expect(extra).toBeLessThanOrEqual(2_394);
       expect(hex(src.snapshot().rows)).toBe(hex(pool.rows));

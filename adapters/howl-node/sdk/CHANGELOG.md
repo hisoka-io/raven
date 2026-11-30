@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+Pairs with a node of wire version 2; a node of version 1 is refused.
+
+- Every answer's header is 64 bytes and states `savedLeafCount`, the leaf count of the pool's newest
+  saved root (`CheckpointSaved`). `sync()` reports it and `state` holds it; a snapshot stores it.
+- `merkleWitness(index)` builds at `state.savedLeafCount`, the only count whose root the pool knows
+  for a fresh spend. A note at or past it syncs once and then throws a `HowlError` of kind
+  `NotCheckpointed` until the pool saves a root over it. `merkleWitness(index, leafCount)` builds at
+  the count given, as before.
+- `witnessSource` builds at that count and refuses a note no saved root covers the same way; it
+  takes Howl's `expectedLeafIndex` and refuses a commitment the wallet found at another index.
+- `openSigningSession` defaults to the saved count and refuses a note past it.
+
 ## 0.1.0-alpha.1
 
 The first published release. It pairs with `@hisoka-io/howl-client-wasm`,

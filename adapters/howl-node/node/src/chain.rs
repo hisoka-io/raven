@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 use std::future::Future;
 
 use howl_indexer::{
-    RawLog, TOPIC_GENESIS_SEEDED, TOPIC_LEAF_INSERTED, TOPIC_NEW_NOTE, TOPIC_NEW_PRIVATE_MEMO,
+    RawLog, TOPIC_CHECKPOINT_SAVED, TOPIC_GENESIS_SEEDED, TOPIC_LEAF_INSERTED, TOPIC_NEW_NOTE,
+    TOPIC_NEW_PRIVATE_MEMO,
 };
 use serde_json::{json, Value};
 
@@ -352,6 +353,7 @@ impl Chain for RpcChain {
 
     async fn logs(&self, from: u64, to: u64) -> Result<Vec<BlockLog>, ChainError> {
         let topics = [
+            TOPIC_CHECKPOINT_SAVED,
             TOPIC_LEAF_INSERTED,
             TOPIC_GENESIS_SEEDED,
             TOPIC_NEW_NOTE,

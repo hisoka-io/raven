@@ -16,7 +16,17 @@ import {
   type KeyMode,
 } from "../src/index.js";
 import { countAfter, LocalChain } from "./helpers/chain.js";
-import { chainRoots, fixture, hex, unhex, walletTags, wasm, type FixtureLog } from "./helpers/fixture.js";
+import {
+  CHECKPOINT_SAVED,
+  chainRoots,
+  fixture,
+  hex,
+  unhex,
+  walletTags,
+  wasm,
+  type FixtureLog,
+} from "./helpers/fixture.js";
+import { HowlError } from "../src/index.js";
 
 const BIN = process.env.HOWL_NODE_BIN ?? "";
 const live = BIN !== "" && existsSync(BIN);
@@ -28,7 +38,7 @@ function syncPath(n: number): string {
   return `GET /howl/v1/sync?since=${at}&upper=0` + (at > 0 ? `&held=${at}` : "");
 }
 /** An idle sync: the header, three runs, and the rows and leaves past the rounded cursor. */
-const idleBytes = (n: number): number => 96 + (n % SYNC_CURSOR_GRANULE) * (6 + 32);
+const idleBytes = (n: number): number => 104 + (n % SYNC_CURSOR_GRANULE) * (6 + 32);
 
 /** A transport that records every path asked for and the bytes moved. */
 function recorded(url: string): HowlTransport & { paths: string[]; down: number[]; up: number[] } {
@@ -252,7 +262,7 @@ describe.skipIf(!live)("against a running node", () => {
         for (const k of posts) {
           if (set === 2 && transport.paths[k] === "POST /howl/v1/notes") {
             // one 9,212-byte slot per ladder step, after the header and count
-            expect((transport.down[k]! - 58) % 9_212, w.label).toBe(0);
+            expect((transport.down[k]! - 66) % 9_212, w.label).toBe(0);
           }
         }
         const row = (bytes[`${keyMode} set ${set}`] ??= { up: 0, down: 0, posts: 0 });
@@ -531,6 +541,64 @@ describe.skipIf(!live)("against a running node", () => {
     expect(src.state.leafCount).toBe(base.leafCount);
     expect(src.state.block).toBe(await chain.head());
     expect(hex(src.state.root)).toBe(hex(base.root));
+  });
+
+  it("witnesses are built at the pool's newest saved root, and a note past it waits for the next", async () => {
+    const leaves = [...lastFork!.leaves];
+    const word = (n: number) => "0x" + n.toString(16).padStart(64, "0");
+    const rootOf = (n: number): Uint8Array => {
+      const all = new Uint8Array(n * 32);
+      leaves.slice(0, n).forEach((l, i) => all.set(l, i * 32));
+      return wasm.treeRoot(n, new Uint8Array(0), all);
+    };
+    const notes = (count: number): FixtureLog[] =>
+      Array.from({ length: count }, (_, k) => {
+        const commitment = new Uint8Array(randomBytes(32));
+        commitment[0]! &= 0x0f;
+        const index = leaves.length;
+        leaves.push(commitment);
+        let data = "0x" + hex(new Uint8Array(randomBytes(32)).map((b, i) => (i === 0 ? b & 0x0f : b)));
+        for (let w = 0; w < 7; w++) data += "00".repeat(31) + "01";
+        return {
+          log_index: k,
+          address: fixture.pool,
+          topics: [fixture.topics.NewNote!, word(index), "0x" + hex(commitment)],
+          data,
+        };
+      });
+    const saved = (logIndex: number): FixtureLog => ({
+      log_index: logIndex,
+      address: fixture.pool,
+      topics: [CHECKPOINT_SAVED, "0x" + hex(rootOf(leaves.length))],
+      data: word(leaves.length),
+    });
+    // one block that ends with a saved root, then one that saves none
+    const first = notes(3);
+    first.push(saved(first.length));
+    await chain.mine(first, leaves.length);
+    const covered = leaves.length;
+    await chain.mine(notes(2), leaves.length);
+    await chain.caughtUp(leaves.length);
+
+    const { source: src } = source(chain, "session");
+    const synced = await src.sync();
+    expect([synced.leafCount, synced.savedLeafCount]).toEqual([leaves.length, covered]);
+    expect(src.state.savedLeafCount).toBe(covered);
+    const inSaved = await src.merkleWitness(covered - 1);
+    expect(inSaved.leafCount).toBe(covered);
+    expect(hex(bigintField.toBytes(inSaved.root))).toBe(hex(rootOf(covered)));
+    await expect(src.merkleWitness(covered)).rejects.toSatisfy(
+      (e: unknown) => e instanceof HowlError && e.kind === "NotCheckpointed",
+    );
+    // an explicit count is still built, at the caller's word
+    expect((await src.merkleWitness(covered, leaves.length)).leafCount).toBe(leaves.length);
+
+    // the pool saves a root over the waiting notes, with no new leaf
+    await chain.mine([saved(0)], leaves.length);
+    await chain.caughtUp(leaves.length);
+    const late = await src.merkleWitness(covered);
+    expect(late.leafCount).toBe(leaves.length);
+    expect(hex(bigintField.toBytes(late.root))).toBe(hex(rootOf(leaves.length)));
   });
 });
 
