@@ -110,7 +110,10 @@ impl TestNode {
                         return errors;
                     }
                 }
-                Err(e) => errors.push(e.to_string()),
+                Err(e) => {
+                    howl_node::publish_failed(&self.follower, &self.engine, &e).expect("publish");
+                    errors.push(e.to_string());
+                }
             }
         }
         panic!(
@@ -373,8 +376,12 @@ async fn until_gap(node: &mut TestNode) -> (usize, howl_node::follow::FollowErro
                     rewinds += 1;
                 }
             }
-            Err(e @ howl_node::follow::FollowError::Gap { .. }) => return (rewinds, e),
-            Err(_) => {}
+            Err(e) => {
+                howl_node::publish_failed(&node.follower, &node.engine, &e).expect("publish");
+                if matches!(e, howl_node::follow::FollowError::Gap { .. }) {
+                    return (rewinds, e);
+                }
+            }
         }
     }
     panic!("no gap after 200 steps and {rewinds} rewinds");
@@ -398,6 +405,48 @@ fn with_unreadable(fixture: &Fixture, unreadable: u64) -> (Vec<RawLog>, RawLog, 
     }));
     leaves.extend(ext.leaves);
     (logs, good.expect("the note"), leaves, ext.last_block)
+}
+
+/// One step, published whether it read or failed; then the table served is the store's, a prefix
+/// of `leaves`.
+async fn gap_step(
+    node: &mut TestNode,
+    leaves: &[Node],
+) -> Result<Step, howl_node::follow::FollowError> {
+    let step = node.follower.step().await;
+    match &step {
+        Ok(step) => howl_node::publish(&node.follower, &node.engine, step).expect("publish"),
+        Err(e) => howl_node::publish_failed(&node.follower, &node.engine, e).expect("publish"),
+    }
+    let served = node.sync().await;
+    let n = usize::try_from(served.leaf_count).expect("count");
+    assert_eq!(
+        served.leaf_count,
+        node.follower.store().leaf_count(),
+        "served vs held"
+    );
+    assert_eq!(
+        served.root,
+        root_of(&leaves[..n.min(leaves.len())]),
+        "a non-prefix at {n}"
+    );
+    step
+}
+
+/// The table holds fewer than `leaf` leaves and its newest mark is before `block`.
+fn stands_before(node: &TestNode, leaf: u64, block: u64) {
+    let store = node.follower.store();
+    assert!(
+        store.leaf_count() < leaf,
+        "the table holds {}",
+        store.leaf_count()
+    );
+    let newest = store.marks().last().expect("a mark");
+    assert!(
+        newest.block < block,
+        "the table stands at block {}",
+        newest.block
+    );
 }
 
 /// Stopped at `leaf`, whose note sits in `block`: every step names it, and the table stands
@@ -529,7 +578,10 @@ async fn settle_counting(node: &mut TestNode) -> (usize, Vec<String>) {
                     _ => {}
                 }
             }
-            Err(e) => errors.push(e.to_string()),
+            Err(e) => {
+                howl_node::publish_failed(&node.follower, &node.engine, &e).expect("publish");
+                errors.push(e.to_string());
+            }
         }
     }
     panic!("no idle step; {rewinds} rewinds, errors {errors:?}");
@@ -581,16 +633,20 @@ async fn reads_an_endpoint_cuts_short_stop_before_the_gap_and_heal_once_served()
     // short of the block that showed it, and may end on the leaf below the gap.
     chain.cap_logs(3);
     chain.set_head(last);
-    let (_, e) = until_gap(&mut node).await;
-    assert!(
-        matches!(e, FollowError::Gap { leaf: l, .. } if l == leaf),
-        "{e}"
-    );
-    let store = node.follower.store();
-    assert!(
-        store.leaf_count() < leaf
-            || store.marks().last().expect("a mark").block < good.block_number
-    );
+    // Every step: the table serves a prefix of the chain, and a Gap leaves it before the
+    // leaf's block.
+    let mut gaps = 0;
+    for _ in 0..40 {
+        if let Err(e) = gap_step(&mut node, &leaves).await {
+            assert!(
+                matches!(e, FollowError::Gap { leaf: l, .. } if l == leaf),
+                "{e}"
+            );
+            gaps += 1;
+            stands_before(&node, leaf, good.block_number);
+        }
+    }
+    assert!(gaps > 0, "the cap never stopped the follower at the gap");
     chain.add_logs(vec![good]);
     node.settle().await;
     let served = node.sync().await;
@@ -598,6 +654,149 @@ async fn reads_an_endpoint_cuts_short_stop_before_the_gap_and_heal_once_served()
         (served.leaf_count, served.root),
         (leaves.len() as u64, root_of(&leaves))
     );
+}
+
+/// The fixture chain with `with_unreadable`'s 12 blocks under `seed`: two seeds give two forks
+/// with different notes at the same positions, leaf `fixture.leaf_count + 5` unreadable in both.
+fn unreadable_fork(fixture: &Fixture, seed: u64) -> (Vec<RawLog>, Vec<Node>) {
+    let (mut tree, mut leaves) = fixture_tree(fixture);
+    let ext = extend_saving(fixture.pool, &mut tree, fixture.head + 1, 12, 1, seed, 4);
+    let leaf = fixture.leaf_count + 5;
+    let logs = ext
+        .logs
+        .iter()
+        .cloned()
+        .map(|mut log| {
+            if log.topics.len() > 2 && log.topics[1][24..] == leaf.to_be_bytes() {
+                log.topics[0] = [0x5a; 32];
+            }
+            log
+        })
+        .collect();
+    leaves.extend(ext.leaves);
+    (logs, leaves)
+}
+
+/// A follower that saw the gap at leaf k once, then read from below k with a head on leaf k's
+/// own block (or a walk past it with `deep`): it holds k leaves, its newest mark on that block.
+async fn cut_on_the_leaf_block(
+    dir: &std::path::Path,
+    fixture: &Fixture,
+    deep: bool,
+) -> (TestNode, FakeChain, RawLog, Vec<Node>, u64) {
+    let (logs, good, leaves, last) = with_unreadable(fixture, 5);
+    let leaf = fixture.leaf_count + 5;
+    let chain = FakeChain::new(fixture.pool, fixture.first_block, logs, fixture.head);
+    let tuning = if deep {
+        shallow()
+    } else {
+        howl_node::Tuning::default()
+    };
+    let mut node = TestNode::start_tuned(
+        config(dir, fixture, Duration::from_secs(3_600)),
+        chain.clone(),
+        tuning,
+    );
+    assert!(node.settle().await.is_empty());
+    chain.set_head(last);
+    let mut sighted = false;
+    for _ in 0..20 {
+        if matches!(gap_step(&mut node, &leaves).await, Ok(Step::Rewound { .. })) {
+            sighted = true;
+            break;
+        }
+    }
+    assert!(sighted, "the gap was never seen");
+    chain.set_head(good.block_number + if deep { 2 } else { 0 });
+    for _ in 0..6 {
+        let _ = gap_step(&mut node, &leaves).await;
+        if node.follower.store().leaf_count() == leaf {
+            break;
+        }
+    }
+    let newest = *node.follower.store().marks().last().expect("a mark");
+    assert_eq!(
+        node.follower.store().leaf_count(),
+        leaf,
+        "precondition: k leaves held"
+    );
+    assert!(
+        newest.block >= good.block_number,
+        "precondition: a mark on the leaf's block"
+    );
+    chain.set_head(last);
+    (node, chain, good, leaves, leaf)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_on_the_leaf_block_goes_back_below_it_before_the_gap_and_heals_once_served() {
+    use howl_node::follow::FollowError;
+    let fixture = Fixture::load();
+    for deep in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut node, chain, good, leaves, leaf) =
+            cut_on_the_leaf_block(dir.path(), &fixture, deep).await;
+        let step = gap_step(&mut node, &leaves).await;
+        assert!(
+            matches!(&step, Err(FollowError::Gap { leaf: l, rewound: Some(_), .. }) if *l == leaf),
+            "deep={deep}: {step:?}"
+        );
+        stands_before(&node, leaf, good.block_number);
+        chain.add_logs(vec![good]);
+        let (_, errors) = settle_counting(&mut node).await;
+        assert!(errors.is_empty(), "deep={deep}: {errors:?}");
+        let served = node.sync().await;
+        assert_eq!(
+            (served.leaf_count, served.root),
+            (leaves.len() as u64, root_of(&leaves)),
+            "deep={deep}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_with_the_table_on_the_leaf_block_stops_before_it_and_heals_once_served() {
+    let fixture = Fixture::load();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (node, chain, good, leaves, leaf) =
+        cut_on_the_leaf_block(dir.path(), &fixture, false).await;
+    drop(node);
+    let mut node = TestNode::start(dir.path(), &fixture, chain.clone());
+    let (rewinds, _) = until_gap(&mut node).await;
+    assert!(rewinds <= 1, "{rewinds} rewinds after the restart");
+    stopped_before(&mut node, leaf, good.block_number).await;
+    chain.add_logs(vec![good]);
+    assert!(node.settle().await.is_empty());
+    let served = node.sync().await;
+    assert_eq!(
+        (served.leaf_count, served.root),
+        (leaves.len() as u64, root_of(&leaves))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_dropped_going_back_over_a_gap_are_not_served_after_a_reorg() {
+    let fixture = Fixture::load();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut node, chain, _, leaves, leaf) =
+        cut_on_the_leaf_block(dir.path(), &fixture, false).await;
+    // Going back over the gap: the step fails, and the table served is the one it went to.
+    assert!(gap_step(&mut node, &leaves).await.is_err());
+    // The chain reorganises above the table's newest mark onto other notes, leaf k unreadable
+    // too: every step serves the new chain's rows, never the dropped ones.
+    let from = node.follower.store().marks().last().expect("a mark").block + 1;
+    let (fork_logs, fork_leaves) = unreadable_fork(&fixture, 0x0bad);
+    chain.fork(
+        from,
+        fork_logs
+            .into_iter()
+            .filter(|l| l.block_number >= from)
+            .collect(),
+    );
+    for _ in 0..6 {
+        let _ = gap_step(&mut node, &fork_leaves).await;
+    }
+    assert!(node.sync().await.leaf_count <= leaf);
 }
 
 #[tokio::test(flavor = "multi_thread")]

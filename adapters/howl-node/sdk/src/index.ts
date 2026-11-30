@@ -32,10 +32,12 @@ export {
 export {
   discoverySource,
   witnessSource,
+  openWitnessSpend,
   type DiscoveryReads,
   type HowlDiscoverySource,
   type HowlWitnessSource,
   type WitnessSourceOptions,
+  type SpendSource,
 } from "./howl.js";
 export { KIND, type HowlAnswerView, type HowlBatchHandle, type HowlCellsView, type HowlClientHandle, type HowlTreeHandle, type HowlWasm } from "./wasm.js";
 export {

@@ -7,6 +7,7 @@ import {
   discoverySource,
   missRecord,
   openSigningSession,
+  openWitnessSpend,
   RavenHowlSource,
   witnessSource,
   type DiscoveryReads,
@@ -58,6 +59,7 @@ describe("Howl's MerkleWitnessSource", () => {
       field: bigintField,
       leafIndexOf: (c) => found.get(c),
       isKnownRoot,
+      leafCount: 1_100,
       observe: (w, k) => {
         seen.push([w, k]);
       },
@@ -128,15 +130,14 @@ describe("the count of the pool's newest saved root", () => {
 
   it("refuses a default witness past it with NotCheckpointed, and builds one at a count asked for", async () => {
     const src = fresh();
-    await expect(src.merkleWitness(1_040)).rejects.toMatchObject({
-      kind: "NotCheckpointed",
-      message: /past the pool's newest saved root, over 1040 of 1100 leaves/,
-    });
+    const past = src.merkleWitness(1_040);
+    await expect(past).rejects.toMatchObject({ kind: "NotCheckpointed" });
+    await expect(past).rejects.toThrow(/covers 1040 of 1100 leaves: a path to it folds to a saved root after the pool's next checkpoint/);
     expect((await src.merkleWitness(1_040, 1_100)).leafCount).toBe(1_100);
   });
 
   it("gives the wallet port no witness for a note no saved root covers", async () => {
-    const ws = witnessSource({
+    const ws = await openWitnessSpend({
       source: fresh(),
       field: bigintField,
       leafIndexOf: (c) => (c === commitment(1_050) ? 1_050 : c === commitment(10) ? 10 : undefined),
@@ -197,23 +198,25 @@ describe("the count of the pool's newest saved root", () => {
     moving.savedLeafCount = 1_040;
     const at = (p: number): bigint => bigintField.fromBytes(moving.leaves.slice(p * 32, (p + 1) * 32));
     const src = new RavenHowlSource({ transport: served(moving, new Set()), wasm, field: bigintField });
-    const port = (leafCount?: number) =>
-      witnessSource({
-        source: src,
-        field: bigintField,
-        leafIndexOf: (c) => [10, 1_030, 1_060].find((p) => at(p) === c),
-        isKnownRoot: async () => true,
-        ...(leafCount === undefined ? {} : { leafCount }),
-      });
+    const options = {
+      source: src,
+      field: bigintField,
+      leafIndexOf: (c: bigint) => [10, 1_030, 1_060].find((p) => at(p) === c),
+      isKnownRoot: async () => true,
+    };
     const count = (await src.sync()).savedLeafCount;
-    const pinned = port(count);
+    const pinned = witnessSource({ ...options, leafCount: count });
     const a = await pinned.witnessFor(at(10), 10);
     moving.savedLeafCount = 1_100;
     const b = await pinned.witnessFor(at(1_030), 1_030);
     expect(b.root).toBe(a.root);
-    await expect(pinned.witnessFor(at(1_060), 1_060)).rejects.toMatchObject({ kind: "NotCheckpointed" });
-    // unpinned, the second input lands under the newer root
-    expect((await port().witnessFor(at(1_030), 1_030)).root).not.toBe(a.root);
+    // past the spend's count: the error names a count to build at, not a wait
+    const past = pinned.witnessFor(at(1_060), 1_060);
+    await expect(past).rejects.toMatchObject({ kind: "NotCheckpointed" });
+    await expect(past).rejects.toThrow(/past the count 1040; build it at a saved count that covers it/);
+    // the next spend opens at the newer root and reaches the newer note
+    const next = await openWitnessSpend(options);
+    expect((await next.witnessFor(at(1_060), 1_060)).root).not.toBe(a.root);
   });
 
   it("is reached through the same requests for a leaf below it and past it, pinned or not", async () => {
@@ -231,19 +234,17 @@ describe("the count of the pool's newest saved root", () => {
       });
       return t.paths.slice(before);
     };
-    const port = (src: RavenHowlSource<bigint>, leafCount?: number) =>
-      witnessSource({
-        source: src,
-        field: bigintField,
-        leafIndexOf: (c) => [3_060, 3_071].find((p) => at(p) === c),
-        isKnownRoot: async () => true,
-        ...(leafCount === undefined ? {} : { leafCount }),
-      });
+    const options = (src: RavenHowlSource<bigint>) => ({
+      source: src,
+      field: bigintField,
+      leafIndexOf: (c: bigint) => [3_060, 3_071].find((p) => at(p) === c),
+      isKnownRoot: async () => true,
+    });
     const calls: [string, (p: number) => (src: RavenHowlSource<bigint>) => Promise<unknown>][] = [
       ["merkleWitness", (p) => (src) => src.merkleWitness(p)],
       ["merkleWitness at a count", (p) => (src) => src.merkleWitness(p, 3_070)],
-      ["witnessSource", (p) => (src) => port(src).witnessFor(at(p), p)],
-      ["witnessSource pinned", (p) => (src) => port(src, 3_070).witnessFor(at(p), p)],
+      ["openWitnessSpend", (p) => async (src) => (await openWitnessSpend(options(src))).witnessFor(at(p), p)],
+      ["witnessSource", (p) => (src) => witnessSource({ ...options(src), leafCount: 3_070 }).witnessFor(at(p), p)],
       ["openSigningSession", (p) => (src) => openSigningSession(src, [p])],
       ["openSigningSession at a count", (p) => (src) => openSigningSession(src, [p], 3_070)],
     ];
@@ -273,21 +274,66 @@ describe("the count of the pool's newest saved root", () => {
     expect(src.feed.length).toBe(1_100);
   });
 
-  it("is held by a port for all its witnesses, so one spend's inputs share one root", async () => {
+  it("is read once for a spend: concurrent witnesses share one root while the pool saves a newer one", async () => {
     const moving = new Pool(1_100, new Map());
     moving.savedLeafCount = 1_040;
     const at = (p: number): bigint => bigintField.fromBytes(moving.leaves.slice(p * 32, (p + 1) * 32));
     const src = new RavenHowlSource({ transport: served(moving, new Set()), wasm, field: bigintField });
-    const ws = witnessSource({
+    const spend = await openWitnessSpend({
       source: src,
       field: bigintField,
       leafIndexOf: (c) => [10, 1_030].find((p) => at(p) === c),
       isKnownRoot: async () => true,
     });
-    const a = await ws.witnessFor(at(10), 10);
     moving.savedLeafCount = 1_100;
-    const b = await ws.witnessFor(at(1_030), 1_030);
-    expect(b.root).toBe(a.root);
+    const [a, b] = await Promise.all([spend.witnessFor(at(10), 10), spend.witnessFor(at(1_030), 1_030)]);
+    const opened = wasm.treeRoot(
+      1_040,
+      wasm.blockNode(moving.leaves.subarray(0, 1_024 * 32)),
+      moving.leaves.subarray(1_024 * 32, 1_040 * 32),
+    );
+    expect([hex(bigintField.toBytes(a.root)), hex(bigintField.toBytes(b.root))]).toEqual([hex(opened), hex(opened)]);
+    expect(() =>
+      witnessSource({ source: src, field: bigintField, leafIndexOf: () => 1, isKnownRoot: async () => true, leafCount: -1 }),
+    ).toThrow(RangeError);
+  });
+
+  it("reads the pool's root at the count for a note past it as for a note below it", async () => {
+    const read: string[] = [];
+    const port = await openWitnessSpend({
+      source: fresh(),
+      field: bigintField,
+      leafIndexOf: (c) => [1_030, 1_050].find((p) => commitment(p) === c),
+      isKnownRoot: async (root) => {
+        read.push(hex(bigintField.toBytes(root)));
+        return true;
+      },
+    });
+    await port.witnessFor(commitment(1_030), 1_030);
+    await expect(port.witnessFor(commitment(1_050), 1_050)).rejects.toMatchObject({ kind: "NotCheckpointed" });
+    expect(read).toEqual([hex(savedRoot), hex(savedRoot)]);
+  });
+
+  it("from a node behind, leaves the held tree, newest block and leaf blocks exactly as they were", async () => {
+    const held = new Pool(1_100, new Map());
+    held.savedLeafCount = 1_040;
+    const ahead = new Pool(3_000, new Map(), held);
+    ahead.savedLeafCount = 10;
+    ahead.chainBlock = held.chainBlock - 1;
+    let at = held;
+    const transport = {
+      get: (path: string) => served(at, new Set()).get(path),
+      post: (path: string, body: Uint8Array) => served(at, new Set()).post(path, body),
+    };
+    const src = new RavenHowlSource({ transport, wasm, field: bigintField });
+    await src.sync();
+    const before = { snapshot: src.snapshot(), block1: await src.fetchLeafBlock(1), block2: await src.fetchLeafBlock(2) };
+    at = ahead;
+    await expect(src.sync()).rejects.toMatchObject({ kind: "Stale" });
+    const after = { snapshot: src.snapshot(), block1: await src.fetchLeafBlock(1), block2: await src.fetchLeafBlock(2) };
+    expect(after).toEqual(before);
+    at = held;
+    expect((await src.sync()).rewoundTo).toBeUndefined();
   });
 
   it("is refused from a snapshot that names more than its leaves", () => {

@@ -162,6 +162,22 @@ pub fn publish<C: Chain>(
     Ok(())
 }
 
+/// Serve what a failed step left: a step that went back before it failed changed the table.
+///
+/// # Errors
+/// [`EngineError`] when the refresh fails; a later publish retries it.
+pub fn publish_failed<C: Chain>(
+    follower: &Follower<C>,
+    engine: &Engine,
+    error: &FollowError,
+) -> Result<(), EngineError> {
+    if let Some(from) = error.rewound() {
+        engine.refresh(follower.store(), follower.upper(), from)?;
+    }
+    engine.freshness().failed();
+    Ok(())
+}
+
 /// Whether `step` left the table at `head`, the head it read.
 fn at_head(step: &Step, head: Option<u64>) -> bool {
     match step {
@@ -221,7 +237,9 @@ pub fn follow_until<C: Chain>(
                 }
             }
             Err(e) => {
-                engine.freshness().failed();
+                if let Err(refresh) = publish_failed(&follower, engine, &e) {
+                    tracing::error!(error = %refresh, "publishing the table failed");
+                }
                 tracing::warn!(error = %e, "follow step failed; retrying");
                 poll
             }

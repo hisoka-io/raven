@@ -10,23 +10,19 @@ Breaking:
   that reads anything other than `"unconfirmed"` as settled must handle `"unsaved"` as pending.
 - `merkleWitness(index, count)` and `openSigningSession(indices, count)` refuse a leaf at or past
   the count with `NotCheckpointed`, as `witnessSource` does, where they threw `RangeError`.
+- `witnessSource` requires `leafCount`; `openWitnessSpend` reads it for a spend.
 
 - Every answer's header is 64 bytes and states `savedLeafCount`, the leaf count of the pool's newest
   saved root (`CheckpointSaved`). `sync()` reports it and `state` holds it; a snapshot stores it.
-- `merkleWitness(index)` syncs once, whatever the index, and builds at `state.savedLeafCount`, the
-  count of the pool's newest saved root. A note at or past it throws a `HowlError` of kind
-  `NotCheckpointed` until the pool saves a root over it. `merkleWitness(index, leafCount)` builds at
-  the count given, as before.
+- `merkleWitness(index)` builds at `state.savedLeafCount`, the count of the pool's newest saved
+  root. A note at or past the count throws a `HowlError` of kind `NotCheckpointed`.
+  `merkleWitness(index, leafCount)` builds at the count given, as before.
 - `confirmNote` answers `"unsaved"` for the tree's leaf at or past the saved count: on chain, under
   no saved root yet.
-- A sync that finds the saved count lower than before reads on as after a rewind (`rewoundTo`), or
-  is `Stale` from a node behind the verified block.
-- `witnessSource` builds at that count and refuses a note no saved root covers the same way; it
-  takes Howl's `expectedLeafIndex` and refuses a commitment the wallet found at another index. A
-  port holds the count of its first witness for every later one, or the `leafCount` it is given:
-  one port per spend.
-- A witness sends the same requests whatever the leaf: one sync without a count, then the leaf's
-  own block and the count's block when not held.
+- `openWitnessSpend(options)` opens Howl's witness port for one spend, every input at the newest
+  saved count; `witnessSource(options)` takes that count as a required `leafCount`. The port takes
+  Howl's `expectedLeafIndex` and refuses a commitment the wallet found at another index.
+- A witness sends the same requests whatever the leaf's position against the count.
 - `openSigningSession` defaults to the saved count and refuses a note past it.
 
 ## 0.1.0-alpha.1
