@@ -73,11 +73,11 @@ export interface TagPrefixSegment {
 }
 
 export interface SyncResult extends AnswerState {
-  /** The pool's root at `leafCount`, checked against the client's own tree. */
+  /** The tree's root at `leafCount`, checked against the client's own tree. */
   readonly root: Uint8Array;
   /**
    * Leaves the pool's newest saved root covers, as the node states it: the count a spend proves
-   * at. A note at or past it is under no saved root yet.
+   * at. A note at or past it is spendable once the pool saves its next root.
    */
   readonly savedLeafCount: number;
   /** Feed rows downloaded by this sync. */
@@ -102,7 +102,7 @@ export interface MerkleWitness<F> {
   readonly block: number;
   /** Level 0 up; a zero sibling means the node is carried up unhashed. */
   readonly siblings: readonly F[];
-  /** The pool's root at `leafCount`; confirm it with the pool's `isKnownRoot`. */
+  /** The tree's root at `leafCount`; at a count the pool saved a root over, the pool's `isKnownRoot` confirms it. */
   readonly root: F;
   readonly leaf: F;
 }
@@ -129,8 +129,8 @@ export interface FirstOccurrence<F> {
 /**
  * What `confirmNote` could check without a request: `"confirmed"` when the note is the verified
  * tree's leaf below `state.savedLeafCount`, under the pool's newest saved root and so spendable;
- * `"unsaved"` when it is the verified tree's leaf at or past that count, on chain but under no
- * saved root yet, so neither spendable nor a settled balance until a sync moves the count past it;
+ * `"unsaved"` when it is the verified tree's leaf at or past that count, on chain and pending
+ * until a sync moves the count past it, when it becomes spendable;
  * `"unconfirmed"` when the client does not hold that leaf's block yet or the leaf is at or past the
  * verified count.
  */
@@ -900,9 +900,8 @@ export class RavenHowlSource<F> {
    * The path of `leafIndex` in the tree of the first `leafCount` leaves, built from the verified
    * tree and checked by folding it. By default it is built at `state.savedLeafCount`, the count
    * of the pool's newest saved root; the pool keeps every root it saved, so a count it saved
-   * earlier serves as well. A leaf at or past the count throws `NotCheckpointed`, and the call
-   * sends the same requests whatever the leaf's position against the count. Its `block` is that
-   * of the newest verified state, whatever `leafCount` is asked for.
+   * earlier serves as well. A leaf at or past the count throws `NotCheckpointed`. Its `block` is
+   * that of the newest verified state, whatever `leafCount` is asked for.
    */
   merkleWitness(leafIndex: number, leafCount?: number): Promise<MerkleWitness<F>> {
     return this.#exclusive(() => this.#merkleWitness(leafIndex, leafCount));
@@ -916,7 +915,12 @@ export class RavenHowlSource<F> {
     const n = leafCount ?? this.#state.savedLeafCount;
     checkPosition(n, "leaf count");
     if (n > this.#state.leafCount) {
-      throw new RangeError(`count ${n}: the verified tree holds ${this.#state.leafCount}`);
+      const { leafCount: held, block } = this.#state;
+      throw new HowlError(
+        "Stale",
+        `count ${n} is past the verified tree of ${held} leaves: build at a count it holds, or open a new spend`,
+        { state: { leafCount: held, block } },
+      );
     }
     const own = Math.floor(leafIndex / LEAF_BLOCK_SIZE);
     const inTree = leafIndex < this.#state.leafCount;
@@ -951,10 +955,12 @@ export class RavenHowlSource<F> {
 
   #notCheckpointed(leafIndex: number, count: number, asked: boolean, root: Uint8Array): HowlError {
     const { leafCount, block, savedLeafCount } = this.#state;
-    const next = asked
-      ? `build it at a saved count that covers it; the newest this client holds covers ${savedLeafCount} of ${leafCount} leaves`
-      : `the pool's newest saved root covers ${savedLeafCount} of ${leafCount} leaves: ` +
-        "a path to it folds to a saved root after the pool's next checkpoint";
+    const next = !asked
+      ? `the pool's newest saved root covers ${savedLeafCount} of ${leafCount} leaves: ` +
+        "a path to it folds to a saved root after the pool's next checkpoint"
+      : count === savedLeafCount
+        ? "a newer saved root will cover it: open a new spend once the pool saves it"
+        : `build it at a saved count that covers it; the newest this client holds covers ${savedLeafCount} of ${leafCount} leaves`;
     return new HowlError("NotCheckpointed", `leaf ${leafIndex} is past the count ${count}; ${next}`, {
       state: { leafCount, block },
       root,

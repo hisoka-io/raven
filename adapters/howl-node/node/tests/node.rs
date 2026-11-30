@@ -800,6 +800,63 @@ async fn rows_dropped_going_back_over_a_gap_are_not_served_after_a_reorg() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_that_failed_going_back_over_a_gap_is_read_again_while_the_gap_lasts() {
+    let fixture = Fixture::load();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut node, chain, _, _, leaf) = cut_on_the_leaf_block(dir.path(), &fixture, false).await;
+    node.engine.fail_next_refresh();
+    let e = node.follower.step().await.expect_err("the gap step");
+    assert!(e.rewound().is_some(), "{e}");
+    assert!(howl_node::publish_failed(&node.follower, &node.engine, &e).is_err());
+    assert!(node.engine.unpublished());
+    // The chain reorganises above the table's newest mark, leaf k unreadable there too: the
+    // next failed step reads the refused refresh again, and the table served is the store's.
+    let from = node.follower.store().marks().last().expect("a mark").block + 1;
+    let (fork_logs, fork_leaves) = unreadable_fork(&fixture, 0x0bad);
+    chain.fork(
+        from,
+        fork_logs
+            .into_iter()
+            .filter(|l| l.block_number >= from)
+            .collect(),
+    );
+    for _ in 0..6 {
+        let _ = gap_step(&mut node, &fork_leaves).await;
+    }
+    assert!(!node.engine.unpublished());
+    assert!(node.sync().await.leaf_count <= leaf);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn under_a_result_cap_every_served_state_is_a_verified_prefix_of_the_chain() {
+    let fixture = Fixture::load();
+    for cap in [2, 4] {
+        let (logs, good, leaves, last) = with_unreadable(&fixture, 5);
+        let leaf = fixture.leaf_count + 5;
+        let chain = FakeChain::new(fixture.pool, fixture.first_block, logs, fixture.head);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut node = TestNode::start(dir.path(), &fixture, chain.clone());
+        node.catch_up().await;
+        chain.cap_logs(cap);
+        chain.set_head(last);
+        // The served count may go back with the table over the gap; each state served is the
+        // store's, a prefix of the chain below the gap.
+        for _ in 0..40 {
+            let _ = gap_step(&mut node, &leaves).await;
+            assert!(node.sync().await.leaf_count <= leaf, "cap {cap}");
+        }
+        chain.add_logs(vec![good]);
+        node.settle().await;
+        let served = node.sync().await;
+        assert_eq!(
+            (served.leaf_count, served.root),
+            (leaves.len() as u64, root_of(&leaves)),
+            "cap {cap}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_follower_stopped_at_a_gap_follows_a_fork_that_ends_before_the_leaf() {
     let fixture = Fixture::load();
     let (logs, good, leaves, last) = with_unreadable(&fixture, 5);

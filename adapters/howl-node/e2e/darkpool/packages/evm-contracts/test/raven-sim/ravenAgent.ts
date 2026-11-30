@@ -1,8 +1,8 @@
 // A wallet that finds its notes and its Merkle paths through a Raven Howl node, and nothing else.
 // The chain is used only to send transactions and for the reads Raven does not serve (spent set,
 // isKnownRoot). An independent ScanEngine over the chain's own logs grades it, every step. A path is
-// built at the pool's newest saved root; before a spend whose inputs no saved root covers yet, the
-// wallet saves one with a `checkpoint()` call, as a wallet on a quiet pool does.
+// built at the pool's newest saved root; before a spend whose inputs are past it, the agent calls
+// `checkpoint()` and waits for Raven to serve the new root, so every spend proves at a saved count.
 import { ethers } from "ethers";
 import {
   DarkAccount,

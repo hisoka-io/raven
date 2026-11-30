@@ -211,6 +211,7 @@ describe("the count of the pool's newest saved root", () => {
     const b = await pinned.witnessFor(at(1_030), 1_030);
     expect(b.root).toBe(a.root);
     // past the spend's count: the error names a count to build at, not a wait
+    await src.sync();
     const past = pinned.witnessFor(at(1_060), 1_060);
     await expect(past).rejects.toMatchObject({ kind: "NotCheckpointed" });
     await expect(past).rejects.toThrow(/past the count 1040; build it at a saved count that covers it/);
@@ -334,6 +335,41 @@ describe("the count of the pool's newest saved root", () => {
     expect(after).toEqual(before);
     at = held;
     expect((await src.sync()).rewoundTo).toBeUndefined();
+  });
+
+  it("names a newer saved root for a spend input past the spend's own newest count", async () => {
+    const port = await openWitnessSpend({
+      source: fresh(),
+      field: bigintField,
+      leafIndexOf: (c) => (c === commitment(1_050) ? 1_050 : undefined),
+      isKnownRoot: async () => true,
+    });
+    const past = port.witnessFor(commitment(1_050), 1_050);
+    await expect(past).rejects.toMatchObject({ kind: "NotCheckpointed" });
+    await expect(past).rejects.toThrow(/a newer saved root will cover it: open a new spend once the pool saves it/);
+  });
+
+  it("refuses a spend's count past a tree a reorganisation shortened with Stale, and a new spend builds", async () => {
+    const short = new Pool(1_100, new Map());
+    short.savedLeafCount = 1_040;
+    const long = new Pool(1_200, new Map(), short);
+    long.savedLeafCount = 1_150;
+    let at = long;
+    const transport = {
+      get: async (path: string) => {
+        const u = /^\/howl\/v1\/upper\?since=(\d+)$/.exec(path);
+        return u !== null ? at.upperAnswer(Number(u[1])) : served(at, new Set()).get(path);
+      },
+      post: (path: string, body: Uint8Array) => served(at, new Set()).post(path, body),
+    };
+    const src = new RavenHowlSource({ transport, wasm, field: bigintField });
+    const c = bigintField.fromBytes(long.leaves.slice(1_030 * 32, 1_031 * 32));
+    const options = { source: src, field: bigintField, leafIndexOf: () => 1_030, isKnownRoot: async () => true };
+    const spend = await openWitnessSpend(options);
+    at = short;
+    expect((await src.sync()).rewoundTo).toBeDefined();
+    await expect(spend.witnessFor(c, 1_030)).rejects.toMatchObject({ kind: "Stale" });
+    expect((await (await openWitnessSpend(options)).witnessFor(c, 1_030)).leafIndex).toBe(1_030);
   });
 
   it("is refused from a snapshot that names more than its leaves", () => {

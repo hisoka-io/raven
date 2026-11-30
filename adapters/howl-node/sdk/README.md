@@ -7,7 +7,8 @@ Howl discovery over a Raven Howl node, for wallets.
 - It reads the 256-byte `howl-note-v1` cells of the positions that match in **private batches**
   (PIR), under a packing key it uploads once per session, or carries in each request.
 - It keeps the pool's **tree** as verified level by level and builds a note's depth-32 path at
-  any leaf count it chooses, ready for the pool's `isKnownRoot`.
+  any leaf count it chooses; at a saved count (by default `state.savedLeafCount`) the path folds
+  to a root the pool's `isKnownRoot` confirms.
 
 Every answer names the leaf count and the chain block it was read at. Each sync is checked
 against the tree the client verified before, so a chain reorganisation under the wallet's cursor
@@ -58,9 +59,9 @@ const witness = await source.merkleWitness(records[0].leafIndex); // at state.sa
 sends no request, whatever the record's position: when the client does not hold the note's
 1,024-leaf block, or the position is at or past `state.leafCount`, it answers `"unconfirmed"`, and
 the check is made after a later sync or at spend time against the witness. A note that is the
-verified tree's leaf at or past `state.savedLeafCount` answers `"unsaved"`: it is on chain, under
-no root the pool has saved yet, so a wallet counts it as pending, neither spendable nor settled
-balance, until a sync moves the saved count past it. `"confirmed"` is a note below that count.
+verified tree's leaf at or past `state.savedLeafCount` answers `"unsaved"`: it is on chain and
+pending, and a wallet counts it as spendable balance once a sync moves the saved count past it.
+`"confirmed"` is a note below that count, spendable now.
 
 `state.savedLeafCount` is the node's statement of the count of the pool's newest saved root. The
 client holds it to at most the verified leaf count and folds the root at it from its own tree; the
@@ -71,8 +72,7 @@ A spend with several inputs takes all its paths at one count, so the inputs fold
 even when the pool saves a newer one between them: `openWitnessSpend` reads the newest saved count
 once and builds every witness of the spend at it. Called directly, read
 `(await source.sync()).savedLeafCount` once and pass it to every `merkleWitness(index, count)`.
-A witness sends the same requests whatever the leaf's position against the count, and a leaf at or
-past the count is `NotCheckpointed` on every path.
+A leaf at or past the count is `NotCheckpointed` on every path.
 
 A feed row is six bytes, so a row of another note can match a tag. Read and try to open every
 matched position, never only the first: a tag is in use when any of its rows opens.
@@ -91,7 +91,7 @@ counter reconcile) use `matches(tags)` or the `feed` view of the synced rows, an
 | `matches(tags, from?)` | positions whose feed row equals a tag's low six bytes |
 | `feed` | read-only view of the synced feed rows: `length`, `bytes()`, `matches(prefixTags, from?)` |
 | `fetchNotes(positions)` | private read, one record per position in request order, batches of up to the node's ladder cap; position 0 (the genesis filler) is refused; a position at or past `state.leafCount` takes a slot like any other and answers a record that opens to nothing (`commitmentPrefix` all zero), so sync and ask again |
-| `confirmNote(record, commitment)` | checks a recomputed commitment against the record's prefix and, when the client holds the note's block, the verified tree's leaf at its position; sends no request; `"confirmed"` below `state.savedLeafCount`, `"unsaved"` at or past it, `"unconfirmed"` otherwise, including a position at or past `state.leafCount` |
+| `confirmNote(record, commitment)` | checks a recomputed commitment against the record's prefix and, when the client holds the note's block, the verified tree's leaf at its position; `"confirmed"` below `state.savedLeafCount`, `"unsaved"` at or past it, `"unconfirmed"` otherwise, including a position at or past `state.leafCount` |
 | `fetchTagPrefixes(since)` | one feed segment as served |
 | `fetchLeafBlock(b)` | the leaves of block `b`; call it at spend time, not at discovery |
 | `merkleWitness(index, leafCount?)` | siblings from level 0 up, the root at that count, folded and checked; by default at `state.savedLeafCount`, the count of the pool's newest saved root; a note at or past the count throws `NotCheckpointed`; its `block` is the newest verified block, not the block at that count |

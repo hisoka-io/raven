@@ -162,19 +162,22 @@ pub fn publish<C: Chain>(
     Ok(())
 }
 
-/// Serve what a failed step left: a step that went back before it failed changed the table.
+/// Serve what a failed step left: a step that went back before it failed changed the table, and
+/// a refresh refused before is read again.
 ///
 /// # Errors
-/// [`EngineError`] when the refresh fails; a later publish retries it.
+/// [`EngineError`] when the refresh fails; the next publish, of a step or of a failed step,
+/// reads it again.
 pub fn publish_failed<C: Chain>(
     follower: &Follower<C>,
     engine: &Engine,
     error: &FollowError,
 ) -> Result<(), EngineError> {
-    if let Some(from) = error.rewound() {
+    engine.freshness().failed();
+    if error.rewound().is_some() || engine.unpublished() {
+        let from = error.rewound().unwrap_or(u64::MAX);
         engine.refresh(follower.store(), follower.upper(), from)?;
     }
-    engine.freshness().failed();
     Ok(())
 }
 
