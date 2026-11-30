@@ -78,7 +78,12 @@ const PARAM_SET = process.env.SIM_PARAM_SET ?? "";
 const SMOKE = process.env.SIM_SMOKE === "1";
 const MIN_TX = Number(process.env.SIM_MIN_TX ?? "100");
 const UNIT = 10n ** 15n;
-const LEAF_INSERTED = ethers.id("LeafInserted(uint256,bytes32,bytes32)");
+const NEW_NOTE = ethers.id("NewNote(uint256,bytes32,uint256,bytes32[7])");
+const NEW_PRIVATE_MEMO = ethers.id(
+  "NewPrivateMemo(uint256,bytes32,uint256,uint256,uint256,bytes32[7])",
+);
+const GENESIS_SEEDED = ethers.id("GenesisSeeded(uint256,bytes32)");
+const CHECKPOINT_SAVED = ethers.id("CheckpointSaved(bytes32,uint256)");
 // Howl's generated verifiers revert from assembly with these selectors (their Errors.sol names)
 const VERIFIER_ERRORS: Record<string, string> = {
   "0xeb73e0bd": "ValueGeLimbMax",
@@ -204,10 +209,11 @@ function plantDroppedRow(route: string, ex: any) {
   if (route !== "/howl/v1/sync" && route !== "/howl/v1/prefixes") return ex;
   const body = new Uint8Array(ex.body);
   const view = new DataView(body.buffer);
-  const base = Number(view.getBigUint64(56));
-  const next = Number(view.getBigUint64(64));
+  // past the 64-byte header: base u64, next u64, then the rows
+  const base = Number(view.getBigUint64(64));
+  const next = Number(view.getBigUint64(72));
   if (PLANT_DROP_LEAF < base || PLANT_DROP_LEAF >= next) return ex;
-  const at = 72 + (PLANT_DROP_LEAF - base) * 6;
+  const at = 80 + (PLANT_DROP_LEAF - base) * 6;
   body.fill(0, at, at + 6);
   plantHits += 1;
   return { ...ex, body };
@@ -385,8 +391,9 @@ describe("Raven multi-agent simulation on Howl's contracts", function () {
       await new Promise((r) => setTimeout(r, 100));
     }
 
-    // chain truth for every leaf and root: LeafInserted(leafIndex, leaf, newRoot), read again whenever
-    // the head block's hash changes, so a reorganisation is never graded against orphaned logs
+    // chain truth for every leaf and saved root: the note and genesis events place the leaves and
+    // CheckpointSaved(root, leafCount) the roots, read again whenever the head block's hash changes, so
+    // a reorganisation is never graded against orphaned logs
     let rootAfter = new Map<number, string>();
     let leafAt = new Map<number, string>();
     let scannedAt = "";
@@ -395,16 +402,20 @@ describe("Raven multi-agent simulation on Howl's contracts", function () {
       if (head.hash !== scannedAt) {
         const logs = await provider.getLogs({
           address: poolAddr,
-          topics: [LEAF_INSERTED],
+          topics: [[NEW_NOTE, NEW_PRIVATE_MEMO, GENESIS_SEEDED, CHECKPOINT_SAVED]],
           fromBlock: 0,
           toBlock: head.number,
         });
         rootAfter = new Map();
         leafAt = new Map();
         for (const l of logs) {
-          const i = Number(BigInt(l.topics[1]!));
-          leafAt.set(i, "0x" + l.data.slice(2, 66));
-          rootAfter.set(i + 1, "0x" + l.data.slice(66, 130));
+          if (l.topics[0] === CHECKPOINT_SAVED) {
+            rootAfter.set(Number(BigInt(l.data)), l.topics[1]!);
+          } else if (l.topics[0] === GENESIS_SEEDED) {
+            leafAt.set(0, "0x" + l.data.slice(2, 66));
+          } else {
+            leafAt.set(Number(BigInt(l.topics[1]!)), l.topics[2]!);
+          }
         }
         scannedAt = head.hash!;
       }
@@ -412,6 +423,31 @@ describe("Raven multi-agent simulation on Howl's contracts", function () {
     const chainRootAt = async (count: number) => {
       await chainLogs();
       return rootAfter.get(count);
+    };
+    // the root over the chain's first `count` leaves, folded here, for counts the pool saved no root at
+    let truthTree: Awaited<ReturnType<typeof newSeededTree>> | null = null;
+    let truthLeaves: string[] = [];
+    const chainTreeRootAt = async (count: number): Promise<string | undefined> => {
+      await chainLogs();
+      const leaves: string[] = [];
+      for (let i = 0; i < count; i++) {
+        const leaf = leafAt.get(i);
+        if (leaf === undefined) return undefined;
+        leaves.push(leaf);
+      }
+      const kept =
+        truthTree !== null &&
+        truthLeaves.length <= leaves.length &&
+        truthLeaves.every((l, i) => BigInt(l) === BigInt(leaves[i]!));
+      if (!kept) {
+        truthTree = await newSeededTree(31337n);
+        truthLeaves = [leaves[0]!];
+      }
+      for (const leaf of leaves.slice(truthLeaves.length)) {
+        await truthTree!.insert(new Fr(BigInt(leaf)));
+        truthLeaves.push(leaf);
+      }
+      return (await truthTree!.getRootAt(count)).toString();
     };
 
     const agents: RavenAgent[] = [];
@@ -507,25 +543,33 @@ describe("Raven multi-agent simulation on Howl's contracts", function () {
     >();
     let witnessCursor = new Map<string, number>(agents.map((a) => [a.name, 0]));
 
-    const nodeRoot = async (count: number): Promise<string | null> => {
+    // the header's root at its count, and the count the pool's newest saved root covers
+    const nodeState = async (
+      count: number,
+    ): Promise<{ root: string; saved: number } | null> => {
       const r = await fetch(`${node.url}/howl/v1/prefixes?since=${count}`);
       if (r.status !== 200) return null;
       const body = new Uint8Array(await r.arrayBuffer());
-      return ethers.hexlify(body.subarray(24, 56));
+      return {
+        root: ethers.hexlify(body.subarray(24, 56)),
+        saved: Number(ethers.toBigInt(body.subarray(56, 64))),
+      };
     };
     const waitCaughtUp = async (): Promise<number> => {
       const t0 = performance.now();
       const want = Number(await darkPool.getNextLeafIndex());
+      const [, savedCount] = await darkPool.latestCheckpoint();
       const head = await provider.getBlockNumber();
-      const root = await chainRootAt(want);
+      const root = await chainTreeRootAt(want);
       for (;;) {
         const h = await node.health();
         if (h !== null && h.leaves === want && h.block >= head) {
-          const served = await nodeRoot(want);
+          const served = await nodeState(want);
           if (
             served !== null &&
             root !== undefined &&
-            BigInt(served) === BigInt(root)
+            BigInt(served.root) === BigInt(root) &&
+            served.saved === Number(savedCount)
           )
             return performance.now() - t0;
         }
@@ -801,7 +845,7 @@ describe("Raven multi-agent simulation on Howl's contracts", function () {
       await (
         await token.connect(outsider).approve(poolAddr, ethers.MaxUint256)
       ).wait();
-      const spend = await userSpendScalar(outsider.address);
+      const spend = await userSpendScalar(outsider);
       for (let i = 0; i < count; i++) {
         const eph = evenYEphemeral(
           BigInt(ethers.hexlify(ethers.randomBytes(16))),
@@ -840,7 +884,7 @@ describe("Raven multi-agent simulation on Howl's contracts", function () {
       let leaves = Number(await darkPool.getNextLeafIndex());
       const count = target - leaves;
       if (count <= 0) return;
-      const spend = await userSpendScalar(outsider.address);
+      const spend = await userSpendScalar(outsider);
       const eph = evenYEphemeral(
         BigInt(ethers.hexlify(ethers.randomBytes(16))),
       );
@@ -1149,7 +1193,7 @@ describe("Raven multi-agent simulation on Howl's contracts", function () {
         const tree = await newSeededTree(31337n);
         for (let i = 1; i < Number(await darkPool.getNextLeafIndex()); i++)
           await tree.insert(new Fr(BigInt(i) * 7919n));
-        const spend = await userSpendScalar(bob.address);
+        const spend = await userSpendScalar(bob.signer as any);
         const eph = evenYEphemeral(
           BigInt(ethers.hexlify(ethers.randomBytes(8))),
         );
@@ -1524,6 +1568,10 @@ describe("Raven multi-agent simulation on Howl's contracts", function () {
         agents.map((a) => [a.name, a.found().length]),
       ),
       spendsWithRavenPaths: witnesses.length,
+      // checkpoint() calls a wallet sent to save a root over a note it spent
+      checkpointsSent: Object.fromEntries(
+        agents.map((a) => [a.name, a.checkpointsSent]),
+      ),
       witnessesAllKnownRoots: witnesses.every(
         (w) => w.knownRoot && w.chainRootAtCount,
       ),

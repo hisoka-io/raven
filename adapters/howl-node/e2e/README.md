@@ -28,7 +28,13 @@ run on push.
 | `full:<set>` | 26 rounds with 2,100 outsider deposits and a pool grown to 70,000 leaves, past the 65,536-row feed segment (1 h 45 min on a 16-core machine) | on demand |
 
 Proofs are real. Wallet circuits are proved with bb.js, and the Kage settlement proof, which is
-recursive, with native bb 5.0.0.
+recursive, with native bb (5.3.0 at the pinned commit).
+
+The pool saves its root lazily (`CheckpointSaved`): at 16 pending leaves, or at an inserting action or a
+`checkpoint()` call 10 minutes or more after the last. A wallet spends at the count of the newest saved
+root; when no saved root covers a note it is about to spend, the agent calls `checkpoint()` and waits
+for Raven to serve the new root, as a wallet on a quiet pool does. The Kage and multisig smoke saves a
+root the same way before each path it takes.
 
 ## Running it locally
 
@@ -40,6 +46,8 @@ adapters/howl-node/e2e/run.sh darkpool e2e-out stage
 adapters/howl-node/e2e/run.sh darkpool e2e-out sim:1 smoke:1 plant:1
 ```
 
-It needs node 22, anvil, nargo 1.0.0-beta.22 and native bb 5.0.0 on `PATH`. Each suite writes
+It needs node 22, anvil, and the nargo and native bb the pinned checkout's setup actions install
+(`.github/actions/setup-nargo`, `.github/actions/setup-bb`: nargo 1.0.0 and bb 5.3.0 at the pinned
+commit). The prover reads bb from `~/.bb/bb`, or from `BB_NATIVE_PATH`. Each suite writes
 `<out>/<suite>.log` and the harness's own records under `<out>/<suite>/` (`summary.json`,
 `mismatches.jsonl`, the node's log).

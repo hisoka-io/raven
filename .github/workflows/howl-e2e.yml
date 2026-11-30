@@ -56,13 +56,8 @@ jobs:
       # Kage settlement proof is recursive, which bb.js does not build) and their pnpm. Node 22 rather
       # than their 20: the harness imports workspace packages that ship TypeScript sources.
       - uses: ./darkpool/.github/actions/setup-nargo
-      - name: install native bb 5.0.0
-        run: |
-          curl -L https://raw.githubusercontent.com/AztecProtocol/aztec-packages/master/barretenberg/bbup/install | bash
-          export PATH="$HOME/.bb:$PATH"
-          bbup -v 5.0.0
-          echo "$HOME/.bb" >> "$GITHUB_PATH"
-          "$HOME/.bb/bb" --version | grep -q '5.0.0'
+      # the native bb the pinned Howl prover checks for, from its own checksummed setup
+      - uses: ./darkpool/.github/actions/setup-bb
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.3.2
