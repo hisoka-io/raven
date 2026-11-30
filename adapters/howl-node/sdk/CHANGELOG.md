@@ -6,12 +6,16 @@ Pairs with a node of wire version 2; a node of version 1 is refused.
 
 - Every answer's header is 64 bytes and states `savedLeafCount`, the leaf count of the pool's newest
   saved root (`CheckpointSaved`). `sync()` reports it and `state` holds it; a snapshot stores it.
-- `merkleWitness(index)` builds at `state.savedLeafCount`, the only count whose root the pool knows
-  for a fresh spend. A note at or past it syncs once and then throws a `HowlError` of kind
+- `merkleWitness(index)` syncs once, whatever the index, and builds at `state.savedLeafCount`, the
+  count of the pool's newest saved root. A note at or past it throws a `HowlError` of kind
   `NotCheckpointed` until the pool saves a root over it. `merkleWitness(index, leafCount)` builds at
   the count given, as before.
+- `confirmNote` answers `"unsaved"` for the tree's leaf at or past the saved count: on chain, under
+  no saved root yet.
+- A sync that finds the saved count lower than before reads on as after a rewind (`rewoundTo`).
 - `witnessSource` builds at that count and refuses a note no saved root covers the same way; it
-  takes Howl's `expectedLeafIndex` and refuses a commitment the wallet found at another index.
+  takes Howl's `expectedLeafIndex` and refuses a commitment the wallet found at another index, and
+  takes `leafCount` to pin every witness of one spend to one saved count.
 - `openSigningSession` defaults to the saved count and refuses a note past it.
 
 ## 0.1.0-alpha.1

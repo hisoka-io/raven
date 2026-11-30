@@ -362,6 +362,67 @@ async fn a_cold_catch_up_reads_in_frames_and_needs_no_old_state() {
     );
 }
 
+/// Step until a step fails with a gap; the rewinds taken and that error.
+async fn until_gap(node: &mut TestNode) -> (usize, howl_node::follow::FollowError) {
+    let mut rewinds = 0;
+    for _ in 0..200 {
+        match node.follower.step().await {
+            Ok(step) => {
+                howl_node::publish(&node.follower, &node.engine, &step).expect("publish");
+                if matches!(step, Step::Rewound { .. }) {
+                    rewinds += 1;
+                }
+            }
+            Err(e @ howl_node::follow::FollowError::Gap { .. }) => return (rewinds, e),
+            Err(_) => {}
+        }
+    }
+    panic!("no gap after 200 steps and {rewinds} rewinds");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_this_build_cannot_read_stops_the_follower_at_its_leaf() {
+    use howl_node::follow::FollowError;
+    let fixture = Fixture::load();
+    let (tree, _) = fixture_tree(&fixture);
+    let first = fixture.head + 1;
+    // One leaf a block, a root saved every 4. Mid-stream, the next leaf exposes the gap; at the
+    // tail, the root saved over it does.
+    for (unreadable, blocks) in [(5u64, 12u64), (11, 12)] {
+        let mut tree = tree.clone();
+        let ext = extend_saving(fixture.pool, &mut tree, first, blocks, 1, 0x9a9, 4);
+        let leaf = fixture.leaf_count + unreadable;
+        let mut logs = fixture.logs.clone();
+        logs.extend(ext.logs.iter().cloned().map(|mut log| {
+            if log.topics.len() > 2 && log.topics[1][24..] == leaf.to_be_bytes() {
+                // a note event of a signature this build does not decode
+                log.topics[0] = [0x5a; 32];
+            }
+            log
+        }));
+        let chain = FakeChain::new(fixture.pool, fixture.first_block, logs, ext.last_block);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut node = TestNode::start(dir.path(), &fixture, chain);
+        let (rewinds, e) = until_gap(&mut node).await;
+        assert!(
+            matches!(e, FollowError::Gap { leaf: l, .. } if l == leaf),
+            "leaf {leaf}: {e}"
+        );
+        assert!(
+            rewinds <= 2,
+            "{rewinds} rewinds before the gap stopped the follower"
+        );
+        // It stays stopped at that leaf, and the table keeps every leaf below it.
+        for _ in 0..3 {
+            assert!(matches!(
+                node.follower.step().await,
+                Err(FollowError::Gap { leaf: l, .. }) if l == leaf
+            ));
+        }
+        assert!(node.follower.store().leaf_count() <= leaf);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_holding_more_than_one_batch_is_cut_at_the_leaves_it_holds() {
     let fixture = Fixture::load();

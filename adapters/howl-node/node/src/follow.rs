@@ -26,7 +26,9 @@
 //! cannot reproduce, one over fewer leaves than the table holds, or a leaf that does not follow the
 //! table's last, means the table's rows are not the chain's even where the hashes agree, and the
 //! table goes back one more mark; so does a count, or a root over leaves the read did not give,
-//! refused twice at the same block.
+//! refused twice at the same block. A gap met again after the table went back below it is in the chain's logs (an event
+//! this build cannot read): the step fails with [`FollowError::Gap`] naming the leaf, and the table
+//! stays where it is.
 //!
 //! A read covers as many blocks as fitted one batch of [`MAX_BATCH_ROWS`] leaves last time,
 //! doubling while it holds less than half of one, and is cut at the last block that fits before
@@ -56,6 +58,18 @@ pub enum FollowError {
     /// The logs read did not index.
     #[error(transparent)]
     Index(#[from] IndexError),
+    /// The pool's logs still lack leaf `leaf` after the table went back below it: an event this
+    /// build cannot read, or a log source that drops it. The table stays where it is, and each
+    /// step reads again without going back further.
+    #[error(
+        "leaf {leaf} is missing from the pool's logs after the table went back below it: {source}"
+    )]
+    Gap {
+        /// The first leaf the logs do not give.
+        leaf: u64,
+        /// The refusal that names it.
+        source: IndexError,
+    },
     /// The table refused.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -165,6 +179,8 @@ pub struct Follower<C> {
     recent: VecDeque<(u64, [u8; 32])>,
     /// The block a step last read from when the pool's count refused its batch.
     refused: Option<u64>,
+    /// The leaf a gap refusal named when the table last went back below it.
+    gap: Option<u64>,
     head_seen: Option<u64>,
 }
 
@@ -213,6 +229,7 @@ impl<C: Chain> Follower<C> {
             lagged: 0,
             recent: VecDeque::new(),
             refused: None,
+            gap: None,
             head_seen: None,
         })
     }
@@ -281,6 +298,17 @@ impl<C: Chain> Follower<C> {
             Ok(batch) => batch,
             Err(e) => {
                 self.reset()?;
+                let gap = match &e {
+                    IndexError::LeafOutOfOrder { expected, .. } => Some(*expected),
+                    IndexError::CheckpointAhead { indexed, .. }
+                    | IndexError::LeafCountMismatch { indexed, .. } => Some(*indexed),
+                    _ => None,
+                };
+                // The same gap after going back below it is in the chain's logs, not a fork:
+                // going back again would only loop.
+                if let Some(leaf) = gap.filter(|leaf| self.gap == Some(*leaf)) {
+                    return Err(FollowError::Gap { leaf, source: e });
+                }
                 let walk_back = match e {
                     // The chain's tree does not continue the table's: rows below the newest
                     // mark belong to another fork, whatever the hashes say.
@@ -295,6 +323,9 @@ impl<C: Chain> Follower<C> {
                     _ => false,
                 };
                 if walk_back {
+                    if gap.is_some() {
+                        self.gap = gap;
+                    }
                     return Ok(match self.reorganised().await? {
                         Some(step) => step,
                         None => self.back_to(self.store.marks().iter().rev().nth(1).copied())?,
@@ -327,6 +358,9 @@ impl<C: Chain> Follower<C> {
             self.range
         };
         self.refused = None;
+        if self.gap.is_some_and(|leaf| self.store.leaf_count() > leaf) {
+            self.gap = None;
+        }
         self.remember(&span.hashes);
         let mut fresh = upper_of(&self.store, self.upper.len() as u64)?;
         self.upper.append(&mut fresh);

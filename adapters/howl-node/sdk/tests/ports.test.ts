@@ -154,6 +154,68 @@ describe("the count of the pool's newest saved root", () => {
     await expect(openSigningSession(src, [10, 1_060])).rejects.toMatchObject({ kind: "NotCheckpointed" });
   });
 
+  it("costs the same requests for a covered leaf and a leaf past it: one sync", async () => {
+    const t = served(pool, new Set());
+    const src = new RavenHowlSource({ transport: t, wasm, field: bigintField });
+    await src.sync();
+    const before = t.paths.length;
+    await src.merkleWitness(1_039);
+    const covered = t.paths.slice(before);
+    await expect(src.merkleWitness(1_050)).rejects.toMatchObject({ kind: "NotCheckpointed" });
+    const tail = t.paths.slice(before + covered.length);
+    expect(covered.length).toBe(1);
+    expect(tail).toEqual(covered);
+  });
+
+  it("tells a note past it apart from a checkpointed one, without a request", async () => {
+    const t = served(pool, new Set());
+    const src = new RavenHowlSource({ transport: t, wasm, field: bigintField });
+    await src.sync();
+    const record = (p: number) => ({
+      ...missRecord(bigintField, p),
+      commitmentPrefix: pool.leaves.slice(p * 32, p * 32 + 16),
+    });
+    const before = t.paths.length;
+    expect(await src.confirmNote(record(1_030), commitment(1_030))).toBe("confirmed");
+    expect(await src.confirmNote(record(1_050), commitment(1_050))).toBe("unsaved");
+    expect(t.paths.length).toBe(before);
+  });
+
+  it("going back is read as a rewind, and reported", async () => {
+    const moving = new Pool(1_100, new Map());
+    moving.savedLeafCount = 1_040;
+    const src = new RavenHowlSource({ transport: served(moving, new Set()), wasm, field: bigintField });
+    expect((await src.sync()).rewoundTo).toBeUndefined();
+    moving.savedLeafCount = 10;
+    const back = await src.sync();
+    expect(back.rewoundTo).toBeDefined();
+    expect([back.savedLeafCount, src.state.savedLeafCount, back.leafCount]).toEqual([10, 10, 1_100]);
+  });
+
+  it("pinned for one spend, holds every input at one saved root while the pool saves a newer one", async () => {
+    const moving = new Pool(1_100, new Map());
+    moving.savedLeafCount = 1_040;
+    const at = (p: number): bigint => bigintField.fromBytes(moving.leaves.slice(p * 32, (p + 1) * 32));
+    const src = new RavenHowlSource({ transport: served(moving, new Set()), wasm, field: bigintField });
+    const port = (leafCount?: number) =>
+      witnessSource({
+        source: src,
+        field: bigintField,
+        leafIndexOf: (c) => [10, 1_030, 1_060].find((p) => at(p) === c),
+        isKnownRoot: async () => true,
+        ...(leafCount === undefined ? {} : { leafCount }),
+      });
+    const count = (await src.sync()).savedLeafCount;
+    const pinned = port(count);
+    const a = await pinned.witnessFor(at(10), 10);
+    moving.savedLeafCount = 1_100;
+    const b = await pinned.witnessFor(at(1_030), 1_030);
+    expect(b.root).toBe(a.root);
+    await expect(pinned.witnessFor(at(1_060), 1_060)).rejects.toMatchObject({ kind: "NotCheckpointed" });
+    // unpinned, the second input lands under the newer root
+    expect((await port().witnessFor(at(1_030), 1_030)).root).not.toBe(a.root);
+  });
+
   it("is refused from a snapshot that names more than its leaves", () => {
     const snap = { ...fresh().snapshot(), savedLeafCount: 1 };
     expect(() => new RavenHowlSource({ transport: served(pool, new Set()), wasm, field: bigintField, snapshot: snap })).toThrow(

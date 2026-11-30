@@ -129,12 +129,16 @@ describe("a pool past one feed segment", () => {
     expect(await src.confirmNote(record(69_999), bigintField.fromBytes(leaf(69_999)))).toBe("confirmed");
     await expect(src.confirmNote(record(69_999), forged(69_999))).rejects.toThrow(/another commitment/);
     expect(transport.paths.slice(mark)).toEqual([]);
-    // spend time: the witness reads the block, and its leaf settles the check
+    // spend time: the witness syncs, whatever the leaf, then reads the block, and its leaf settles
+    // the check
     const witness = await src.merkleWitness(100);
-    expect(transport.paths.slice(mark)).toEqual(["/howl/v1/block/0"]);
+    const spend = transport.paths.slice(mark);
+    expect(spend.length).toBe(2);
+    expect(spend[0]).toMatch(/^\/howl\/v1\/sync\?/);
+    expect(spend[1]).toBe("/howl/v1/block/0");
     expect(witness.leaf).toBe(bigintField.fromBytes(leaf(100)));
     expect(await src.confirmNote(record(100), bigintField.fromBytes(leaf(100)))).toBe("confirmed");
     await expect(src.confirmNote(record(100), forged(100))).rejects.toThrow(/another commitment/);
-    expect(transport.paths.slice(mark)).toEqual(["/howl/v1/block/0"]);
+    expect(transport.paths.slice(mark)).toEqual(spend);
   });
 });

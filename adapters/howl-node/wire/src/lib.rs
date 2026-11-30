@@ -206,8 +206,8 @@ pub struct Header {
     pub block: u64,
     /// The pool's root at `leaf_count`, zero for an empty tree.
     pub root: [u8; 32],
-    /// Leaves the pool's newest saved root covers, at most `leaf_count`. A Merkle path at any
-    /// other count folds to a root the pool may not know.
+    /// Leaves the pool's newest saved root covers, at most `leaf_count`: the count a spend proves
+    /// at, since the pool keeps the roots it saved.
     pub saved_leaf_count: u64,
 }
 

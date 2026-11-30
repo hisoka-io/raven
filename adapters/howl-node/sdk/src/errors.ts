@@ -14,9 +14,9 @@ export type HowlErrorKind =
   /** The answer did not decode, or its parts disagree with each other or with what the
    *  client already verified. */
   | "Protocol"
-  /** No root the pool saved covers the leaf yet, so no path to it folds to a root the pool
-   *  knows. The pool saves one at its next checkpoint: 16 leaves pending, or an inserting
-   *  action or `checkpoint()` call 10 minutes or more after the last one. */
+  /** No root the pool saved covers the leaf yet; a path to it folds to a saved root once the
+   *  pool saves its next one: at 16 leaves pending, or at an inserting action or `checkpoint()`
+   *  call 10 minutes or more after the last one. */
   | "NotCheckpointed";
 
 /** The tree state an answer was read at. */

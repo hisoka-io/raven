@@ -57,7 +57,20 @@ const witness = await source.merkleWitness(records[0].leafIndex); // at state.sa
 `confirmNote` refuses a cell that opens but is not the verified tree's leaf at its position. It
 sends no request, whatever the record's position: when the client does not hold the note's
 1,024-leaf block, or the position is at or past `state.leafCount`, it answers `"unconfirmed"`, and
-the check is made after a later sync or at spend time against the witness.
+the check is made after a later sync or at spend time against the witness. A note that is the
+verified tree's leaf at or past `state.savedLeafCount` answers `"unsaved"`: it is on chain, under
+no root the pool has saved yet, so a wallet counts it as pending, neither spendable nor settled
+balance, until a sync moves the saved count past it. `"confirmed"` is a note below that count.
+
+`state.savedLeafCount` is the node's statement of the count of the pool's newest saved root. The
+client holds it to at most the verified leaf count and folds the root at it from its own tree; the
+pool's `isKnownRoot`, which `witnessSource` reads before it hands over a witness, is what anchors
+it at spend time. A sync that finds it lower than before reads on as after a rewind and reports
+`rewoundTo`.
+
+A spend with several inputs takes all its paths at one count: read `(await source.sync()).savedLeafCount`
+once and pass it to every `merkleWitness(index, count)`, or as `leafCount` to `witnessSource`, so the
+inputs fold to one saved root even when the pool saves a newer one between them.
 
 A feed row is six bytes, so a row of another note can match a tag. Read and try to open every
 matched position, never only the first: a tag is in use when any of its rows opens.
@@ -76,10 +89,10 @@ counter reconcile) use `matches(tags)` or the `feed` view of the synced rows, an
 | `matches(tags, from?)` | positions whose feed row equals a tag's low six bytes |
 | `feed` | read-only view of the synced feed rows: `length`, `bytes()`, `matches(prefixTags, from?)` |
 | `fetchNotes(positions)` | private read, one record per position in request order, batches of up to the node's ladder cap; position 0 (the genesis filler) is refused; a position at or past `state.leafCount` takes a slot like any other and answers a record that opens to nothing (`commitmentPrefix` all zero), so sync and ask again |
-| `confirmNote(record, commitment)` | checks a recomputed commitment against the record's prefix and, when the client holds the note's block, the verified tree's leaf at its position; sends no request; `"unconfirmed"` otherwise, including a position at or past `state.leafCount` |
+| `confirmNote(record, commitment)` | checks a recomputed commitment against the record's prefix and, when the client holds the note's block, the verified tree's leaf at its position; sends no request; `"confirmed"` below `state.savedLeafCount`, `"unsaved"` at or past it, `"unconfirmed"` otherwise, including a position at or past `state.leafCount` |
 | `fetchTagPrefixes(since)` | one feed segment as served |
 | `fetchLeafBlock(b)` | the leaves of block `b`; call it at spend time, not at discovery |
-| `merkleWitness(index, leafCount?)` | siblings from level 0 up, the root at that count, folded and checked; by default at `state.savedLeafCount`, the only count whose root the pool knows for a fresh spend; a note at or past it syncs once, then throws `NotCheckpointed` until the pool saves a root over it; its `block` is the newest verified block, not the block at that count |
+| `merkleWitness(index, leafCount?)` | siblings from level 0 up, the root at that count, folded and checked; by default at `state.savedLeafCount`, the count of the pool's newest saved root, after one sync whatever the index; a note at or past it throws `NotCheckpointed` until the pool saves a root over it; its `block` is the newest verified block, not the block at that count |
 | `snapshot()` | what a wallet stores to resume: feed rows, upper nodes, newest block, state |
 
 A key is built under a secret drawn inside the wasm when a client is created, and never under
