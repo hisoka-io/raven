@@ -54,12 +54,11 @@ export interface WitnessSourceOptions<F> {
   /** Sees every witness built, with the pool's answer for its root, before it is accepted or refused. */
   observe?(witness: MerkleWitness<F>, knownRoot: boolean): void | Promise<void>;
   /**
-   * The count every witness of this port is built at. Default: the newest saved count when the
-   * port builds its first witness, held for every later one, so a spend's inputs fold to one
-   * saved root even when the pool saves a newer one between them. Build one port per spend. A
-   * note at or past the count is `NotCheckpointed`.
+   * The count every witness of this port is built at, so one spend's inputs fold to one saved
+   * root: `openWitnessSpend` reads the newest saved count for a spend and builds the port. A note
+   * at or past the count is `NotCheckpointed`.
    */
-  readonly leafCount?: number;
+  readonly leafCount: number;
 }
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
@@ -67,15 +66,17 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 /**
- * Howl's `MerkleWitnessSource` over `source`, for the wallet's own notes, at the count of the
- * pool's newest saved root. It refuses a commitment the wallet did not find or found at another
- * index than the one asked for, a note no saved root covers yet (`NotCheckpointed`), a tree leaf
- * that is not that commitment, and a root the pool does not know, so a proof is never built on
- * any of them.
+ * Howl's `MerkleWitnessSource` over `source`, for the wallet's own notes, every witness at
+ * `options.leafCount`. It refuses a commitment the wallet did not find or found at another index
+ * than the one asked for, a note at or past the count (`NotCheckpointed`), a tree leaf that is
+ * not that commitment, and a root the pool does not know, so a proof is never built on any of
+ * them.
  */
 export function witnessSource<F>(options: WitnessSourceOptions<F>): HowlWitnessSource<F> {
-  const { source, field } = options;
-  let pinned = options.leafCount;
+  const { source, field, leafCount } = options;
+  if (!Number.isInteger(leafCount) || leafCount < 0) {
+    throw new RangeError(`count ${leafCount} is not a leaf count`);
+  }
   return {
     witnessFor: async (commitment, expectedLeafIndex) => {
       const leafIndex = await options.leafIndexOf(commitment);
@@ -85,8 +86,16 @@ export function witnessSource<F>(options: WitnessSourceOptions<F>): HowlWitnessS
       if (expectedLeafIndex !== undefined && expectedLeafIndex !== leafIndex) {
         throw new RangeError(`the wallet found this commitment at leaf ${leafIndex}, not ${expectedLeafIndex}`);
       }
-      const witness = await source.merkleWitness(leafIndex, pinned);
-      pinned ??= witness.leafCount;
+      let witness: MerkleWitness<F>;
+      try {
+        witness = await source.merkleWitness(leafIndex, leafCount);
+      } catch (e) {
+        // A note past the count reads the pool's root at the count as a note below it does.
+        if (e instanceof HowlError && e.kind === "NotCheckpointed" && e.root !== undefined) {
+          await options.isKnownRoot(field.fromBytes(e.root));
+        }
+        throw e;
+      }
       if (!sameBytes(field.toBytes(witness.leaf), field.toBytes(commitment))) {
         throw new HowlError("Protocol", `leaf ${leafIndex}: the verified tree holds another commitment`);
       }
@@ -98,4 +107,21 @@ export function witnessSource<F>(options: WitnessSourceOptions<F>): HowlWitnessS
       return { leafIndex: witness.leafIndex, siblings: witness.siblings, root: witness.root };
     },
   };
+}
+
+/** What `openWitnessSpend` reads the count from. */
+export interface SpendSource<F> {
+  merkleWitness(leafIndex: number, leafCount?: number): Promise<MerkleWitness<F>>;
+  sync(): Promise<{ readonly savedLeafCount: number }>;
+}
+
+/**
+ * A `witnessSource` for one spend: one sync, then every witness at the pool's newest saved count
+ * it read. Open one per spend.
+ */
+export async function openWitnessSpend<F>(
+  options: Omit<WitnessSourceOptions<F>, "leafCount" | "source"> & { readonly source: SpendSource<F> },
+): Promise<HowlWitnessSource<F>> {
+  const { savedLeafCount } = await options.source.sync();
+  return witnessSource({ ...options, leafCount: savedLeafCount });
 }

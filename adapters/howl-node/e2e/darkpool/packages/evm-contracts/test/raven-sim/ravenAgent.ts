@@ -109,6 +109,7 @@ export interface RavenPorts {
     field: { fromBytes(b: Uint8Array): Fr; toBytes(f: Fr): Uint8Array };
     leafIndexOf(commitment: Fr): number | undefined;
     isKnownRoot(root: Fr): Promise<boolean>;
+    leafCount: number;
     observe?(
       witness: { leafIndex: number; leafCount: number; block: number; root: Fr },
       knownRoot: boolean,
@@ -470,11 +471,15 @@ export class RavenAgent {
     if (this.raven.state.savedLeafCount <= last) await this.saveRootOver(last);
   }
 
-  /** Merkle paths from Raven only, checked against the pool before a proof is built on them. */
+  /**
+   * Merkle paths from Raven only, checked against the pool before a proof is built on them, all
+   * at the saved count the last sync read (a spend's `#cover` syncs first).
+   */
   witnessSource(): MerkleWitnessSource {
     return ravenPorts().witnessSource({
       source: this.raven,
       field: FR_FIELD,
+      leafCount: this.raven.state.savedLeafCount,
       leafIndexOf: (commitment) => {
         const owned = [...this.notes.values()].find((n) =>
           n.commitment.equals(commitment),

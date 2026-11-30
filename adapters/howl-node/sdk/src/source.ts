@@ -553,6 +553,15 @@ export class RavenHowlSource<F> {
         await behindCursor(a);
         continue;
       }
+      // A node behind the verified block with a lower saved count is a replica that has not seen
+      // the newest root yet: nothing of its answer is taken.
+      if (a.savedLeafCount < this.#state.savedLeafCount && a.block < this.#state.block) {
+        throw new HowlError(
+          "Stale",
+          `the node's newest saved root covers ${a.savedLeafCount} leaves at block ${a.block}, behind the ${this.#state.savedLeafCount} at block ${this.#state.block}`,
+          { state: { leafCount: n, block: a.block } },
+        );
+      }
       const before = { index: this.#tree.newestIndex, leaves: this.#tree.newestLeaves() };
       if (upperSince + a.upperNodes.length / NODE_BYTES !== Math.floor(n / LEAF_BLOCK_SIZE)) {
         throw new HowlError("Protocol", `sync carries ${a.upperNodes.length / NODE_BYTES} upper nodes for ${n} leaves`);
@@ -583,17 +592,10 @@ export class RavenHowlSource<F> {
           continue;
         }
       }
-      // A saved count that went back: from a node behind the verified block, a replica that has
-      // not seen the root yet; at or past it, a saved root that left the chain, read on as after
-      // a rewind, so the caller hears of it and no witness is taken at the count that went.
+      // A saved count that went back at or past the verified block: a saved root that left the
+      // chain, read on as after a rewind, so the caller hears of it and no witness is taken at the
+      // count that went.
       if (a.savedLeafCount < this.#state.savedLeafCount) {
-        if (a.block < this.#state.block) {
-          throw new HowlError(
-            "Stale",
-            `the node's newest saved root covers ${a.savedLeafCount} leaves at block ${a.block}, behind the ${this.#state.savedLeafCount} at block ${this.#state.block}`,
-            { state: { leafCount: n, block: a.block } },
-          );
-        }
         rewind(a.savedLeafCount);
         continue;
       }
@@ -898,10 +900,9 @@ export class RavenHowlSource<F> {
    * The path of `leafIndex` in the tree of the first `leafCount` leaves, built from the verified
    * tree and checked by folding it. By default it is built at `state.savedLeafCount`, the count
    * of the pool's newest saved root; the pool keeps every root it saved, so a count it saved
-   * earlier serves as well. A leaf at or past the count throws `NotCheckpointed`, after the same
-   * requests a leaf below it sends: without a count one sync, then the leaf's own block and the
-   * count's block when not held, so the requests never depend on where the leaf sits against the
-   * count. Its `block` is that of the newest verified state, whatever `leafCount` is asked for.
+   * earlier serves as well. A leaf at or past the count throws `NotCheckpointed`, and the call
+   * sends the same requests whatever the leaf's position against the count. Its `block` is that
+   * of the newest verified state, whatever `leafCount` is asked for.
    */
   merkleWitness(leafIndex: number, leafCount?: number): Promise<MerkleWitness<F>> {
     return this.#exclusive(() => this.#merkleWitness(leafIndex, leafCount));
@@ -923,7 +924,9 @@ export class RavenHowlSource<F> {
     if (n % LEAF_BLOCK_SIZE !== 0) await this.#hold(Math.floor((n - 1) / LEAF_BLOCK_SIZE));
     // a full block evicted while the other was fetched is fetched again
     if (inTree) await this.#hold(own);
-    if (leafIndex >= n) throw this.#notCheckpointed(leafIndex, n);
+    if (leafIndex >= n) {
+      throw this.#notCheckpointed(leafIndex, n, leafCount !== undefined, protocol("root", () => this.#tree.root(n)));
+    }
     const path = protocol("path", () => this.#tree.path(leafIndex, n));
     const siblings = path.subarray(0, TREE_DEPTH * NODE_BYTES);
     const root = path.slice(TREE_DEPTH * NODE_BYTES);
@@ -946,14 +949,16 @@ export class RavenHowlSource<F> {
     };
   }
 
-  #notCheckpointed(leafIndex: number, count: number): HowlError {
+  #notCheckpointed(leafIndex: number, count: number, asked: boolean, root: Uint8Array): HowlError {
     const { leafCount, block, savedLeafCount } = this.#state;
-    return new HowlError(
-      "NotCheckpointed",
-      `leaf ${leafIndex} is past the count ${count}; the pool's newest saved root covers ${savedLeafCount} of ${leafCount} leaves: ` +
-        "a path to it folds to a saved root after the pool's next checkpoint",
-      { state: { leafCount, block } },
-    );
+    const next = asked
+      ? `build it at a saved count that covers it; the newest this client holds covers ${savedLeafCount} of ${leafCount} leaves`
+      : `the pool's newest saved root covers ${savedLeafCount} of ${leafCount} leaves: ` +
+        "a path to it folds to a saved root after the pool's next checkpoint";
+    return new HowlError("NotCheckpointed", `leaf ${leafIndex} is past the count ${count}; ${next}`, {
+      state: { leafCount, block },
+      root,
+    });
   }
 
   /**

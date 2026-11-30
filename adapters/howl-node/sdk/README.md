@@ -65,17 +65,14 @@ balance, until a sync moves the saved count past it. `"confirmed"` is a note bel
 `state.savedLeafCount` is the node's statement of the count of the pool's newest saved root. The
 client holds it to at most the verified leaf count and folds the root at it from its own tree; the
 pool's `isKnownRoot`, which `witnessSource` reads before it hands over a witness, is what anchors
-it at spend time. A sync that finds it lower than before, from a node at or past the verified
-block, reads on as after a rewind and reports `rewoundTo`; from a node behind that block it is
-`Stale`.
+it at spend time.
 
 A spend with several inputs takes all its paths at one count, so the inputs fold to one saved root
-even when the pool saves a newer one between them. A `witnessSource` port holds the count of its
-first witness for every later one: build one port per spend. Called directly, read
+even when the pool saves a newer one between them: `openWitnessSpend` reads the newest saved count
+once and builds every witness of the spend at it. Called directly, read
 `(await source.sync()).savedLeafCount` once and pass it to every `merkleWitness(index, count)`.
-Whatever the count and the leaf, a witness sends the same requests: one sync when no count is
-given, then the leaf's own block and the count's block when the client does not hold them; a leaf
-at or past the count is `NotCheckpointed` on every path.
+A witness sends the same requests whatever the leaf's position against the count, and a leaf at or
+past the count is `NotCheckpointed` on every path.
 
 A feed row is six bytes, so a row of another note can match a tag. Read and try to open every
 matched position, never only the first: a tag is in use when any of its rows opens.
@@ -97,7 +94,7 @@ counter reconcile) use `matches(tags)` or the `feed` view of the synced rows, an
 | `confirmNote(record, commitment)` | checks a recomputed commitment against the record's prefix and, when the client holds the note's block, the verified tree's leaf at its position; sends no request; `"confirmed"` below `state.savedLeafCount`, `"unsaved"` at or past it, `"unconfirmed"` otherwise, including a position at or past `state.leafCount` |
 | `fetchTagPrefixes(since)` | one feed segment as served |
 | `fetchLeafBlock(b)` | the leaves of block `b`; call it at spend time, not at discovery |
-| `merkleWitness(index, leafCount?)` | siblings from level 0 up, the root at that count, folded and checked; by default at `state.savedLeafCount`, the count of the pool's newest saved root, after one sync whatever the index; a note at or past it throws `NotCheckpointed` until the pool saves a root over it; its `block` is the newest verified block, not the block at that count |
+| `merkleWitness(index, leafCount?)` | siblings from level 0 up, the root at that count, folded and checked; by default at `state.savedLeafCount`, the count of the pool's newest saved root; a note at or past the count throws `NotCheckpointed`; its `block` is the newest verified block, not the block at that count |
 | `snapshot()` | what a wallet stores to resume: feed rows, upper nodes, newest block, state |
 
 A key is built under a secret drawn inside the wasm when a client is created, and never under
@@ -132,15 +129,16 @@ when to call again. A custom transport passes `headers` in its `Exchange` to car
 
 ## Howl's wallet ports
 
-`discoverySource(source)` and `witnessSource(options)` answer Howl's `DiscoverySource` and
+`discoverySource(source)` and `openWitnessSpend(options)` answer Howl's `DiscoverySource` and
 `MerkleWitnessSource`. Their types are structural, so they plug into `@hisoka/wallets` with no
 dependency on it:
 
 ```ts
-import { discoverySource, witnessSource } from "@hisoka-io/raven-howl-client";
+import { discoverySource, openWitnessSpend } from "@hisoka-io/raven-howl-client";
 
 const discovery = discoverySource(source);
-const witnesses = witnessSource({
+// one per spend: every input's path is taken at the newest saved count read here
+const witnesses = await openWitnessSpend({
   source,
   field,
   leafIndexOf: (commitment) => myNotes.get(commitment.toString()), // the wallet's found notes
@@ -148,6 +146,8 @@ const witnesses = witnessSource({
 });
 const { leafIndex, siblings, root } = await witnesses.witnessFor(commitment);
 ```
+
+`witnessSource({ ..., leafCount })` builds the same port at a saved count the caller chose.
 
 `witnessFor` takes the note's commitment. It refuses a commitment the wallet did not find, a tree
 leaf at that index that is not the commitment, and a root the pool does not know, so a proof is

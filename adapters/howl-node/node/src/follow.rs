@@ -73,6 +73,9 @@ pub enum FollowError {
         leaf: u64,
         /// A block by which the chain holds more than `leaf` leaves.
         through: u64,
+        /// The leaf the table went back to in this step, when it did: what it serves from
+        /// there on changed, as after [`Step::Rewound`].
+        rewound: Option<u64>,
     },
     /// The table refused.
     #[error(transparent)]
@@ -80,6 +83,18 @@ pub enum FollowError {
     /// The tree arithmetic refused.
     #[error(transparent)]
     Tree(#[from] TreeError),
+}
+
+impl FollowError {
+    /// The leaf the table went back to in the failed step, when it did. The table changed
+    /// though the step failed, so whatever serves it must refresh from there.
+    #[must_use]
+    pub const fn rewound(&self) -> Option<u64> {
+        match self {
+            Self::Gap { rewound, .. } => *rewound,
+            _ => None,
+        }
+    }
 }
 
 /// What one step did.
@@ -644,6 +659,7 @@ impl<C: Chain> Follower<C> {
     /// logs': the step fails naming it, with the table before the leaf's block.
     async fn missing(&mut self, missing: Missing) -> Result<Step, FollowError> {
         let again = self.gap.is_some_and(|gap| gap.leaf == missing.leaf);
+        let mut rewound = None;
         if !again || self.store.leaf_count() >= missing.leaf {
             if let Some(step) = self.reorganised().await? {
                 return Ok(step);
@@ -660,12 +676,14 @@ impl<C: Chain> Follower<C> {
             if !again {
                 return Ok(step);
             }
+            rewound = Some(self.store.leaf_count());
         }
         // Seen again, with the table back before the leaf's block: the gap is the logs'.
         self.gap = Some(missing);
         Err(FollowError::Gap {
             leaf: missing.leaf,
             through: missing.through,
+            rewound,
         })
     }
 

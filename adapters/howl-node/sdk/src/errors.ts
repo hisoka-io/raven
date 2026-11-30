@@ -51,11 +51,13 @@ export class HowlError extends Error {
   readonly state: AnswerState | undefined;
   /** For `Busy`: the seconds the node asked the caller to wait, at most `MAX_RETRY_AFTER_SECONDS`. */
   readonly retryAfter: number | undefined;
+  /** For `NotCheckpointed`: the root at the count the witness was asked at, 32 bytes. */
+  readonly root: Uint8Array | undefined;
 
   constructor(
     kind: HowlErrorKind,
     message: string,
-    options: { status?: number; state?: AnswerState; retryAfter?: number; cause?: unknown } = {},
+    options: { status?: number; state?: AnswerState; retryAfter?: number; root?: Uint8Array; cause?: unknown } = {},
   ) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = "HowlError";
@@ -63,6 +65,7 @@ export class HowlError extends Error {
     this.status = options.status;
     this.state = options.state;
     this.retryAfter = options.retryAfter;
+    this.root = options.root;
   }
 
   /** True when the same call may succeed later unchanged. */
