@@ -23,12 +23,15 @@
 //! leaves is refused when the next leaf, root or that count arrives. Until then the table serves
 //! fewer leaves than the chain holds at the block it names: a load-balanced endpoint whose logs
 //! come from a replica more than the walk depth behind can cause that. A saved root the table
-//! cannot reproduce, one over fewer leaves than the table holds, or a leaf that does not follow the
-//! table's last, means the table's rows are not the chain's even where the hashes agree, and the
-//! table goes back one more mark; so does a count, or a root over leaves the read did not give,
-//! refused twice at the same block. A gap met again after the table went back below it is in the chain's logs (an event
-//! this build cannot read): the step fails with [`FollowError::Gap`] naming the leaf, and the table
-//! stays where it is.
+//! cannot reproduce, one over fewer leaves than the table holds, or a leaf numbered below the
+//! table's next, means the table's rows are not the chain's even where the hashes agree, and the
+//! table goes back one more mark; so does a count below the table's refused twice at the same
+//! block. A leaf the logs skip, shown by the next leaf, or by a root over it or the count refused
+//! twice at the same block, sends the table back to the newest mark below that leaf, which is
+//! before the leaf's block, and the next read runs through the block that showed the gap. Met again
+//! from there, the gap is in the chain's logs (an event this build cannot read): the step fails
+//! with [`FollowError::Gap`] naming the leaf, the table stays before its block, and every later
+//! step reads it again, so the table follows on once the logs give the leaf.
 //!
 //! A read covers as many blocks as fitted one batch of [`MAX_BATCH_ROWS`] leaves last time,
 //! doubling while it holds less than half of one, and is cut at the last block that fits before
@@ -58,17 +61,18 @@ pub enum FollowError {
     /// The logs read did not index.
     #[error(transparent)]
     Index(#[from] IndexError),
-    /// The pool's logs still lack leaf `leaf` after the table went back below it: an event this
-    /// build cannot read, or a log source that drops it. The table stays where it is, and each
-    /// step reads again without going back further.
+    /// Read from a point before leaf `leaf`'s block, the pool's logs through block `through`
+    /// still lack the leaf, though the chain holds more leaves by then: an event this build
+    /// cannot read, or a log source that drops it. The table stays before the leaf's block, and
+    /// each step reads again from there, so it follows on once the logs give the leaf.
     #[error(
-        "leaf {leaf} is missing from the pool's logs after the table went back below it: {source}"
+        "the pool's logs through block {through} lack leaf {leaf}, read from before its block"
     )]
     Gap {
         /// The first leaf the logs do not give.
         leaf: u64,
-        /// The refusal that names it.
-        source: IndexError,
+        /// A block by which the chain holds more than `leaf` leaves.
+        through: u64,
     },
     /// The table refused.
     #[error(transparent)]
@@ -162,6 +166,13 @@ fn fit(pool: [u8; 20], from: u64, to: u64, logs: &[BlockLog]) -> (u64, bool) {
     (to, false)
 }
 
+/// Leaf `leaf` is missing from logs that, through block `through`, show the chain holds more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Missing {
+    leaf: u64,
+    through: u64,
+}
+
 /// The table, the indexer that feeds it, and the upper nodes of its full blocks.
 #[derive(Debug)]
 pub struct Follower<C> {
@@ -179,8 +190,9 @@ pub struct Follower<C> {
     recent: VecDeque<(u64, [u8; 32])>,
     /// The block a step last read from when the pool's count refused its batch.
     refused: Option<u64>,
-    /// The leaf a gap refusal named when the table last went back below it.
-    gap: Option<u64>,
+    /// A leaf the logs skipped, and a block by which the chain holds more leaves, while the table
+    /// stands before that leaf's block to read it again.
+    gap: Option<Missing>,
     head_seen: Option<u64>,
 }
 
@@ -272,7 +284,12 @@ impl<C: Chain> Follower<C> {
         if from > head {
             return Ok(Step::Idle { head });
         }
-        let last = from.saturating_add(self.range - 1);
+        let mut last = from.saturating_add(self.range - 1);
+        // A read back over a gap reaches the block that showed it, so it meets the gap again
+        // or the leaf.
+        if let Some(gap) = self.gap {
+            last = last.max(gap.through);
+        }
         let walked_to = head.min(last);
         // A deep read ends one walk below the head it read. On a chain that makes a block while
         // a step runs, the next step would start a walk below the new head and read deep again,
@@ -298,34 +315,56 @@ impl<C: Chain> Follower<C> {
             Ok(batch) => batch,
             Err(e) => {
                 self.reset()?;
+                // Logs past a leaf the table never got: the chain holds more than the read gave.
                 let gap = match &e {
-                    IndexError::LeafOutOfOrder { expected, .. } => Some(*expected),
-                    IndexError::CheckpointAhead { indexed, .. }
-                    | IndexError::LeafCountMismatch { indexed, .. } => Some(*indexed),
+                    IndexError::LeafOutOfOrder {
+                        expected,
+                        found,
+                        block,
+                        ..
+                    } if found > expected => Some(Missing {
+                        leaf: *expected,
+                        through: *block,
+                    }),
+                    IndexError::CheckpointAhead { indexed, block, .. } => Some(Missing {
+                        leaf: *indexed,
+                        through: *block,
+                    }),
+                    IndexError::LeafCountMismatch { indexed, chain } if chain > indexed => {
+                        Some(Missing {
+                            leaf: *indexed,
+                            through: span.to,
+                        })
+                    }
                     _ => None,
                 };
-                // The same gap after going back below it is in the chain's logs, not a fork:
-                // going back again would only loop.
-                if let Some(leaf) = gap.filter(|leaf| self.gap == Some(*leaf)) {
-                    return Err(FollowError::Gap { leaf, source: e });
+                if let Some(missing) = gap {
+                    let again = self.gap.is_some_and(|gap| gap.leaf == missing.leaf);
+                    // Once may be a log index trailing its state; twice at the same block is
+                    // the table disagreeing with the chain.
+                    let trailing = matches!(
+                        e,
+                        IndexError::LeafCountMismatch { .. } | IndexError::CheckpointAhead { .. }
+                    ) && self.refused.replace(from) != Some(from);
+                    if again || !trailing {
+                        return self.missing(missing).await;
+                    }
+                    return Err(e.into());
                 }
+                // The chain's tree does not continue the table's: rows below the newest mark
+                // belong to another fork, whatever the hashes say.
                 let walk_back = match e {
-                    // The chain's tree does not continue the table's: rows below the newest
-                    // mark belong to another fork, whatever the hashes say.
                     IndexError::RootMismatch { .. }
-                    | IndexError::LeafOutOfOrder { .. }
-                    | IndexError::CheckpointBehind { .. } => true,
-                    // Once may be a log index trailing its state; twice at the same block
-                    // is the table disagreeing with the chain.
-                    IndexError::LeafCountMismatch { .. } | IndexError::CheckpointAhead { .. } => {
+                    | IndexError::CheckpointBehind { .. }
+                    | IndexError::LeafOutOfOrder { .. } => true,
+                    // Once may be a log index trailing its state; twice at the same block is
+                    // the table disagreeing with the chain.
+                    IndexError::LeafCountMismatch { .. } => {
                         self.refused.replace(from) == Some(from)
                     }
                     _ => false,
                 };
                 if walk_back {
-                    if gap.is_some() {
-                        self.gap = gap;
-                    }
                     return Ok(match self.reorganised().await? {
                         Some(step) => step,
                         None => self.back_to(self.store.marks().iter().rev().nth(1).copied())?,
@@ -358,7 +397,10 @@ impl<C: Chain> Follower<C> {
             self.range
         };
         self.refused = None;
-        if self.gap.is_some_and(|leaf| self.store.leaf_count() > leaf) {
+        if self
+            .gap
+            .is_some_and(|gap| self.store.leaf_count() > gap.leaf)
+        {
             self.gap = None;
         }
         self.remember(&span.hashes);
@@ -596,6 +638,37 @@ impl<C: Chain> Follower<C> {
         })
     }
 
+    /// A read that skipped leaf `missing.leaf`. The table goes back to the newest mark below the
+    /// leaf, which is before the leaf's block, unless it already stands there, and the next read
+    /// from there runs through `missing.through`. A gap seen again after that is the chain's
+    /// logs': the step fails naming it, with the table before the leaf's block.
+    async fn missing(&mut self, missing: Missing) -> Result<Step, FollowError> {
+        let again = self.gap.is_some_and(|gap| gap.leaf == missing.leaf);
+        if !again || self.store.leaf_count() >= missing.leaf {
+            if let Some(step) = self.reorganised().await? {
+                return Ok(step);
+            }
+            let below = self
+                .store
+                .marks()
+                .iter()
+                .rev()
+                .find(|mark| mark.leaf_count < missing.leaf)
+                .copied();
+            let step = self.back_to(below)?;
+            self.gap = Some(missing);
+            if !again {
+                return Ok(step);
+            }
+        }
+        // Seen again, with the table back before the leaf's block: the gap is the logs'.
+        self.gap = Some(missing);
+        Err(FollowError::Gap {
+            leaf: missing.leaf,
+            through: missing.through,
+        })
+    }
+
     /// Rewind the table to `mark`, or to nothing.
     fn back_to(&mut self, mark: Option<Mark>) -> Result<Step, FollowError> {
         let held = self.store.leaf_count();
@@ -614,6 +687,7 @@ impl<C: Chain> Follower<C> {
         self.reset()?;
         self.lagged = 0;
         self.refused = None;
+        self.gap = None;
         Ok(Step::Rewound {
             leaves: to.leaf_count..held,
             block: to.final_block,

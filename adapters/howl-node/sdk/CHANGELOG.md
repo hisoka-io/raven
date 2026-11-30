@@ -4,6 +4,13 @@
 
 Pairs with a node of wire version 2; a node of version 1 is refused.
 
+Breaking:
+
+- `NoteCheck` gains `"unsaved"`, and `"confirmed"` now means a note below the saved count. A caller
+  that reads anything other than `"unconfirmed"` as settled must handle `"unsaved"` as pending.
+- `merkleWitness(index, count)` and `openSigningSession(indices, count)` refuse a leaf at or past
+  the count with `NotCheckpointed`, as `witnessSource` does, where they threw `RangeError`.
+
 - Every answer's header is 64 bytes and states `savedLeafCount`, the leaf count of the pool's newest
   saved root (`CheckpointSaved`). `sync()` reports it and `state` holds it; a snapshot stores it.
 - `merkleWitness(index)` syncs once, whatever the index, and builds at `state.savedLeafCount`, the
@@ -12,10 +19,14 @@ Pairs with a node of wire version 2; a node of version 1 is refused.
   the count given, as before.
 - `confirmNote` answers `"unsaved"` for the tree's leaf at or past the saved count: on chain, under
   no saved root yet.
-- A sync that finds the saved count lower than before reads on as after a rewind (`rewoundTo`).
+- A sync that finds the saved count lower than before reads on as after a rewind (`rewoundTo`), or
+  is `Stale` from a node behind the verified block.
 - `witnessSource` builds at that count and refuses a note no saved root covers the same way; it
-  takes Howl's `expectedLeafIndex` and refuses a commitment the wallet found at another index, and
-  takes `leafCount` to pin every witness of one spend to one saved count.
+  takes Howl's `expectedLeafIndex` and refuses a commitment the wallet found at another index. A
+  port holds the count of its first witness for every later one, or the `leafCount` it is given:
+  one port per spend.
+- A witness sends the same requests whatever the leaf: one sync without a count, then the leaf's
+  own block and the count's block when not held.
 - `openSigningSession` defaults to the saved count and refuses a note past it.
 
 ## 0.1.0-alpha.1

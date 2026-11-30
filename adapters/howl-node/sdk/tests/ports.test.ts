@@ -216,6 +216,80 @@ describe("the count of the pool's newest saved root", () => {
     expect((await port().witnessFor(at(1_030), 1_030)).root).not.toBe(a.root);
   });
 
+  it("is reached through the same requests for a leaf below it and past it, pinned or not", async () => {
+    // the saved count sits in full block 2, below the newest block 3
+    const straddle = new Pool(3_080, new Map());
+    straddle.savedLeafCount = 3_070;
+    const at = (p: number): bigint => bigintField.fromBytes(straddle.leaves.slice(p * 32, (p + 1) * 32));
+    const requests = async (call: (src: RavenHowlSource<bigint>) => Promise<unknown>): Promise<string[]> => {
+      const t = served(straddle, new Set());
+      const src = new RavenHowlSource({ transport: t, wasm, field: bigintField });
+      await src.sync();
+      const before = t.paths.length;
+      await call(src).catch((e: unknown) => {
+        if ((e as { kind?: string }).kind !== "NotCheckpointed") throw e;
+      });
+      return t.paths.slice(before);
+    };
+    const port = (src: RavenHowlSource<bigint>, leafCount?: number) =>
+      witnessSource({
+        source: src,
+        field: bigintField,
+        leafIndexOf: (c) => [3_060, 3_071].find((p) => at(p) === c),
+        isKnownRoot: async () => true,
+        ...(leafCount === undefined ? {} : { leafCount }),
+      });
+    const calls: [string, (p: number) => (src: RavenHowlSource<bigint>) => Promise<unknown>][] = [
+      ["merkleWitness", (p) => (src) => src.merkleWitness(p)],
+      ["merkleWitness at a count", (p) => (src) => src.merkleWitness(p, 3_070)],
+      ["witnessSource", (p) => (src) => port(src).witnessFor(at(p), p)],
+      ["witnessSource pinned", (p) => (src) => port(src, 3_070).witnessFor(at(p), p)],
+      ["openSigningSession", (p) => (src) => openSigningSession(src, [p])],
+      ["openSigningSession at a count", (p) => (src) => openSigningSession(src, [p], 3_070)],
+    ];
+    for (const [name, call] of calls) {
+      const covered = await requests(call(3_060));
+      const tail = await requests(call(3_071));
+      expect(tail, name).toEqual(covered);
+      expect(covered, name).toContain("/howl/v1/block/2");
+    }
+  });
+
+  it("refuses a leaf past a count asked for with NotCheckpointed on every path", async () => {
+    const src = fresh();
+    await expect(src.merkleWitness(1_050, 1_040)).rejects.toMatchObject({ kind: "NotCheckpointed" });
+    await expect(openSigningSession(src, [10, 1_050], 1_040)).rejects.toMatchObject({ kind: "NotCheckpointed" });
+  });
+
+  it("from a node behind the verified block, a lower count is stale and changes nothing", async () => {
+    const lagging = new Pool(1_100, new Map());
+    lagging.savedLeafCount = 1_040;
+    const src = new RavenHowlSource({ transport: served(lagging, new Set()), wasm, field: bigintField });
+    await src.sync();
+    lagging.savedLeafCount = 10;
+    lagging.chainBlock -= 1;
+    await expect(src.sync()).rejects.toMatchObject({ kind: "Stale" });
+    expect(src.state.savedLeafCount).toBe(1_040);
+    expect(src.feed.length).toBe(1_100);
+  });
+
+  it("is held by a port for all its witnesses, so one spend's inputs share one root", async () => {
+    const moving = new Pool(1_100, new Map());
+    moving.savedLeafCount = 1_040;
+    const at = (p: number): bigint => bigintField.fromBytes(moving.leaves.slice(p * 32, (p + 1) * 32));
+    const src = new RavenHowlSource({ transport: served(moving, new Set()), wasm, field: bigintField });
+    const ws = witnessSource({
+      source: src,
+      field: bigintField,
+      leafIndexOf: (c) => [10, 1_030].find((p) => at(p) === c),
+      isKnownRoot: async () => true,
+    });
+    const a = await ws.witnessFor(at(10), 10);
+    moving.savedLeafCount = 1_100;
+    const b = await ws.witnessFor(at(1_030), 1_030);
+    expect(b.root).toBe(a.root);
+  });
+
   it("is refused from a snapshot that names more than its leaves", () => {
     const snap = { ...fresh().snapshot(), savedLeafCount: 1 };
     expect(() => new RavenHowlSource({ transport: served(pool, new Set()), wasm, field: bigintField, snapshot: snap })).toThrow(

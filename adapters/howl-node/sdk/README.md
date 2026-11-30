@@ -48,10 +48,10 @@ const { leafCount, block } = await source.sync(); // feed delta, upper nodes, ne
 const matches = source.matches(candidateTags); // local scan, no request
 const records = await source.fetchNotes(matches.map((m) => m.position));
 // after opening a record and recomputing its commitment, with no request:
-const check = await source.confirmNote(records[0], commitment); // "confirmed" | "unconfirmed"
+const check = await source.confirmNote(records[0], commitment); // "confirmed" | "unsaved" | "unconfirmed"
 // at spend time:
 const witness = await source.merkleWitness(records[0].leafIndex); // at state.savedLeafCount, or (index, leafCount)
-// witness.leaf must equal the commitment; confirmNote now answers "confirmed" or refuses
+// witness.leaf must equal the commitment; confirmNote now answers "confirmed" or "unsaved", or refuses
 ```
 
 `confirmNote` refuses a cell that opens but is not the verified tree's leaf at its position. It
@@ -65,12 +65,17 @@ balance, until a sync moves the saved count past it. `"confirmed"` is a note bel
 `state.savedLeafCount` is the node's statement of the count of the pool's newest saved root. The
 client holds it to at most the verified leaf count and folds the root at it from its own tree; the
 pool's `isKnownRoot`, which `witnessSource` reads before it hands over a witness, is what anchors
-it at spend time. A sync that finds it lower than before reads on as after a rewind and reports
-`rewoundTo`.
+it at spend time. A sync that finds it lower than before, from a node at or past the verified
+block, reads on as after a rewind and reports `rewoundTo`; from a node behind that block it is
+`Stale`.
 
-A spend with several inputs takes all its paths at one count: read `(await source.sync()).savedLeafCount`
-once and pass it to every `merkleWitness(index, count)`, or as `leafCount` to `witnessSource`, so the
-inputs fold to one saved root even when the pool saves a newer one between them.
+A spend with several inputs takes all its paths at one count, so the inputs fold to one saved root
+even when the pool saves a newer one between them. A `witnessSource` port holds the count of its
+first witness for every later one: build one port per spend. Called directly, read
+`(await source.sync()).savedLeafCount` once and pass it to every `merkleWitness(index, count)`.
+Whatever the count and the leaf, a witness sends the same requests: one sync when no count is
+given, then the leaf's own block and the count's block when the client does not hold them; a leaf
+at or past the count is `NotCheckpointed` on every path.
 
 A feed row is six bytes, so a row of another note can match a tag. Read and try to open every
 matched position, never only the first: a tag is in use when any of its rows opens.
