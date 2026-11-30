@@ -362,16 +362,7 @@ export async function openSigningSession<F>(
   let n = leafCount;
   if (n === undefined) {
     await source.sync();
-    const { savedLeafCount, leafCount: held, block } = source.state;
-    const past = leafIndices.find((i) => i >= savedLeafCount);
-    if (past !== undefined) {
-      throw new HowlError(
-        "NotCheckpointed",
-        `leaf ${past} is past the pool's newest saved root, over ${savedLeafCount} of ${held} leaves`,
-        { state: { leafCount: held, block } },
-      );
-    }
-    n = savedLeafCount;
+    n = source.state.savedLeafCount;
   }
   const witnesses: MerkleWitness<F>[] = [];
   for (const i of leafIndices) witnesses.push(await source.merkleWitness(i, n));
@@ -405,7 +396,7 @@ export async function checkSigningSession<F>(
     try {
       w = await source.merkleWitness(i, session.leafCount);
     } catch (e) {
-      if (!(e instanceof RangeError)) throw e;
+      if (!(e instanceof RangeError) && !(e instanceof HowlError && e.kind === "NotCheckpointed")) throw e;
       throw new SigningSessionRefused("count", i, `leaf ${i} at count ${session.leafCount}: ${e.message}`);
     }
     if (!sameBytes(bytes(w.leaf), bytes(mine))) {

@@ -25,6 +25,8 @@ export class Pool {
   readonly root: Uint8Array;
   /** Leaves the pool's newest saved root covers, as every answer's header states it. */
   savedLeafCount: number;
+  /** The chain block every answer names. */
+  chainBlock = CHAIN_BLOCK;
 
   /** `count` random leaves after those of `base`, when given. */
   constructor(readonly count: number, planted: Map<number, Uint8Array>, base?: Pool) {
@@ -54,7 +56,7 @@ export class Pool {
       0,
       0,
       ...u64(this.count),
-      ...u64(CHAIN_BLOCK),
+      ...u64(this.chainBlock),
       ...this.root,
       ...u64(this.savedLeafCount),
     ];

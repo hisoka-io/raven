@@ -211,6 +211,18 @@ impl FakeChain {
         self.0.lock().expect("lock").largest_read
     }
 
+    /// Serve `logs` too, under the same block hashes: a lagging replica catching up, or a log
+    /// source that serves a note it dropped.
+    pub fn add_logs(&self, logs: Vec<RawLog>) {
+        let mut inner = self.0.lock().expect("lock");
+        let keys: Vec<(u64, u64)> = logs.iter().map(|l| (l.block_number, l.log_index)).collect();
+        inner
+            .logs
+            .retain(|l| !keys.contains(&(l.block_number, l.log_index)));
+        inner.logs.extend(logs);
+        inner.logs.sort_by_key(|l| (l.block_number, l.log_index));
+    }
+
     pub fn set_head(&self, head: u64) {
         self.0.lock().expect("lock").head = head;
     }
