@@ -1,10 +1,15 @@
 // Smoke checks of the two flows the simulation does not run: a Kage swap and a FROST t-of-n multisig
 // spend, on a local anvil chain with Howl's real verifiers and a Raven Howl node following it.
 //
-// Kage: the taker is a Raven-backed wallet. It proves swap_intent on Raven's path at a leaf count it
-// picks and attaches that count to the off-chain order as a hint. The maker is the solver: it keeps
-// its own full tree from LeafInserted (it never reads Raven), resolves the intent's root to a count
-// from its own index, refuses an order whose hint disagrees, and builds its own path at that count.
+// Kage: the taker is a Raven-backed wallet. It proves swap_intent on Raven's path at a count the pool
+// saved a root over, an older one and the newest, and attaches that count to the off-chain order as a
+// hint. The maker is a solver registered and staked in a KageRegistry: it keeps its own full tree from
+// the pool's note events and CheckpointSaved roots (it never reads Raven), resolves the intent's root
+// to a count from its own index, refuses an order whose hint disagrees, builds its own path at that
+// count, and settles through KageSettlement with an EIP-712 approval from its registered signer.
+//
+// The pool saves roots lazily, so before a path is taken the harness saves one with `checkpoint()`,
+// as a wallet on a quiet pool does.
 //
 // Multisig: discovery runs a harness-side scanner over Raven cells (words 0 and 5 rebuilt with
 // owner = multisigOwner(gpk)). The coordinator carries (leafIndex, leafCount, root) in the signing
@@ -66,12 +71,24 @@ import {
 } from "../helpers/fixtures";
 import { buildMultisigNote } from "../helpers/frostMultisig";
 import {
+  HOT_KEY,
+  deployKageRegistry,
+  registerSolver,
+  signSettlement,
+} from "../kage/kageFixtures";
+import { NO_BOUND } from "../helpers/settlementFixtures";
+import { attestViewKeyInProcess } from "@hisoka/wallets/unsafe-sim";
+import {
   RavenAgent,
   useRavenPorts,
   type FoundNote,
   type RavenSource,
 } from "./ravenAgent";
-import type { DarkPool, MockERC20 } from "../../typechain-types";
+import type {
+  DarkPool,
+  KageSettlement,
+  MockERC20,
+} from "../../typechain-types";
 
 const env = (k: string): string => {
   const v = process.env[k];
@@ -81,8 +98,12 @@ const env = (k: string): string => {
 const OUT = env("SIM_OUT_DIR");
 const PARAM_SET = process.env.SIM_PARAM_SET ?? "";
 const KAGE_SWAPS = Number(process.env.SIM_KAGE_SWAPS ?? "2");
-const LEAF_INSERTED = ethers.id("LeafInserted(uint256,bytes32,bytes32)");
-const ROOT_SAVED = ethers.id("RootSaved(bytes32)");
+const NEW_NOTE = ethers.id("NewNote(uint256,bytes32,uint256,bytes32[7])");
+const NEW_PRIVATE_MEMO = ethers.id(
+  "NewPrivateMemo(uint256,bytes32,uint256,uint256,uint256,bytes32[7])",
+);
+const GENESIS_SEEDED = ethers.id("GenesisSeeded(uint256,bytes32)");
+const CHECKPOINT_SAVED = ethers.id("CheckpointSaved(bytes32,uint256)");
 const NOTE_TYPE_MULTISIG = 1n;
 const ASSET_MODULUS = 1n << 160n;
 const SCAN_WINDOW = 16;
@@ -155,13 +176,27 @@ class HowlNode {
       return null;
     }
   }
+  /** The count the node's newest verified saved root covers, from an answer header. */
+  async saved(): Promise<number | null> {
+    try {
+      const r = await fetch(`${this.url}/howl/v1/upper?since=0`);
+      if (r.status !== 200) return null;
+      const body = new Uint8Array(await r.arrayBuffer());
+      return Number(ethers.toBigInt(body.subarray(56, 64)));
+    } catch {
+      return null;
+    }
+  }
 }
 
-/** The solver's own index of the pool: every leaf and root from the chain's logs, never Raven. */
+/**
+ * The solver's own index of the pool: every leaf from the note and genesis events and every saved root
+ * from CheckpointSaved, from the chain's logs, never Raven. Each saved root is checked against its own
+ * tree at that count.
+ */
 class SolverIndex {
   leaves: string[] = [];
   countOfRoot = new Map<string, number>();
-  rootsSaved = new Set<string>();
   constructor(
     readonly provider: typeof ethers.provider,
     readonly pool: string,
@@ -169,44 +204,37 @@ class SolverIndex {
   ) {}
   async refresh() {
     const head = await this.provider.getBlockNumber();
-    const ins = await this.provider.getLogs({
+    const logs = await this.provider.getLogs({
       address: this.pool,
-      topics: [LEAF_INSERTED],
-      fromBlock: this.fromBlock,
-      toBlock: head,
-    });
-    const saved = await this.provider.getLogs({
-      address: this.pool,
-      topics: [ROOT_SAVED],
+      topics: [[NEW_NOTE, NEW_PRIVATE_MEMO, GENESIS_SEEDED, CHECKPOINT_SAVED]],
       fromBlock: this.fromBlock,
       toBlock: head,
     });
     this.leaves = [];
     this.countOfRoot = new Map();
-    for (const l of ins) {
-      const i = Number(BigInt(l.topics[1]!));
+    const saved: [string, number][] = [];
+    for (const l of logs) {
+      if (l.topics[0] === CHECKPOINT_SAVED) {
+        saved.push([BigInt(l.topics[1]!).toString(), Number(BigInt(l.data))]);
+        continue;
+      }
+      const genesis = l.topics[0] === GENESIS_SEEDED;
+      const i = genesis ? 0 : Number(BigInt(l.topics[1]!));
       if (i !== this.leaves.length)
         throw new Error(
           `solver index: leaf ${i} arrived at ${this.leaves.length}`,
         );
-      this.leaves.push("0x" + l.data.slice(2, 66));
-      // count = leafIndex + 1: the root a LeafInserted carries is the root after that leaf
-      this.countOfRoot.set(
-        BigInt("0x" + l.data.slice(66, 130)).toString(),
-        i + 1,
-      );
+      this.leaves.push(genesis ? "0x" + l.data.slice(2, 66) : l.topics[2]!);
     }
-    this.rootsSaved = new Set(
-      saved.map((l) => BigInt(l.topics[1]!).toString()),
-    );
-    // every insert saves its root once, so the two logs must describe the same set
-    if (this.rootsSaved.size !== this.countOfRoot.size)
-      throw new Error(
-        "solver index: RootSaved and LeafInserted disagree in size",
-      );
-    for (const r of this.countOfRoot.keys())
-      if (!this.rootsSaved.has(r))
-        throw new Error(`solver index: root ${r} has no RootSaved`);
+    for (const [root, count] of saved) {
+      if (count > this.leaves.length)
+        throw new Error(
+          `solver index: a root over ${count} leaves of ${this.leaves.length}`,
+        );
+      if ((await this.treeAt(count)).getRoot().toBigInt().toString() !== root)
+        throw new Error(`solver index: the root saved at ${count} is not its tree's`);
+      this.countOfRoot.set(root, count);
+    }
   }
   async treeAt(count: number): Promise<LeanIMT> {
     const t = new LeanIMT(32);
@@ -563,13 +591,24 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
   const chainLeaves = async () => Number(await darkPool.getNextLeafIndex());
   const followed = async () => {
     const want = await chainLeaves();
+    const saved = Number((await darkPool.latestCheckpoint())[1]);
     const t0 = Date.now();
-    while ((await node.leaves()) !== want) {
+    while (
+      (await node.leaves()) !== want ||
+      (await node.saved()) !== saved
+    ) {
       if (Date.now() - t0 > 60_000)
-        throw new Error(`node did not reach ${want} leaves`);
+        throw new Error(
+          `node did not reach ${want} leaves under a root saved at ${saved}`,
+        );
       await new Promise((r) => setTimeout(r, 100));
     }
     return want;
+  };
+  /** Save a root over every leaf so far, as a wallet on a quiet pool does, and wait for Raven to serve it. */
+  const saveRoot = async () => {
+    await (await darkPool.checkpoint()).wait();
+    return followed();
   };
   const source = (): RavenSource & { confirmNote: any } =>
     new sdk.RavenHowlSource({
@@ -581,14 +620,15 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
       },
       keyMode: "session",
     });
+  /** The root the pool saved over its first `count` leaves, if it saved one. */
   const rootAfter = async (count: number) => {
     const logs = await ethers.provider.getLogs({
       address: poolAddr,
-      topics: [LEAF_INSERTED],
+      topics: [CHECKPOINT_SAVED],
       fromBlock: deployBlock,
     });
-    const l = logs.find((x) => Number(BigInt(x.topics[1]!)) === count - 1);
-    return l === undefined ? undefined : "0x" + l.data.slice(66, 130);
+    const l = logs.find((x) => Number(BigInt(x.data)) === count);
+    return l === undefined ? undefined : l.topics[1]!;
   };
   const grade = async (who: string, a: RavenAgent) => {
     await a.discover();
@@ -628,7 +668,7 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
     const genesisLog = (
       await ethers.provider.getLogs({
         address: poolAddr,
-        topics: [LEAF_INSERTED],
+        topics: [GENESIS_SEEDED],
         fromBlock: deployBlock,
       })
     )[0]!;
@@ -682,11 +722,45 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
         rootAfter,
       );
       const index = new SolverIndex(ethers.provider, poolAddr, deployBlock);
-      const solver = new KageSolver(
-        index,
-        await userSpendScalar(makerSigner.address),
-      );
+      const solver = new KageSolver(index, await userSpendScalar(makerSigner));
       await (await tokenB.mint(makerSigner.address, 1000n)).wait();
+      // KageRegistry (USDC-shaped stake) and KageSettlement wired to the pool as a settlement module
+      // (two spends, four outputs, no module words, settle no later than the proof's timestamp), and
+      // one solver registered at the minimum stake, approving settlements with a key that holds no funds
+      const kage = await deployKageRegistry();
+      const kageVerifier = await (
+        await ethers.getContractFactory(
+          "contracts/verifiers/KageVerifier.sol:HonkVerifier",
+        )
+      ).deploy();
+      const settlement = (await (
+        await ethers.getContractFactory("KageSettlement")
+      ).deploy(
+        poolAddr,
+        await kage.registry.getAddress(),
+      )) as unknown as KageSettlement;
+      const [deployer] = await ethers.getSigners();
+      await (
+        await darkPool
+          .connect(deployer!)
+          .registerSettlementModule(
+            await settlement.getAddress(),
+            await kageVerifier.getAddress(),
+            2,
+            4,
+            0,
+            0,
+            NO_BOUND,
+          )
+      ).wait();
+      const solverId = await registerSolver(
+        kage.registry,
+        kage.stakeToken,
+        kage.solverOwner,
+        HOT_KEY.address,
+      );
+      const { chainId } = await ethers.provider.getNetwork();
+      log({ step: "solver-registered", solverId, signer: HOT_KEY.address });
 
       const takerDeposit = async (v: bigint) => {
         const p = await taker.proveDeposit(v, await token.getAddress());
@@ -723,6 +797,7 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
 
       await takerDeposit(100n);
       await makerDeposit(100n);
+      await saveRoot();
       const olderCount = await chainLeaves();
       await makerDeposit(100n);
       await takerDeposit(100n);
@@ -730,6 +805,7 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
 
       const swaps = KAGE_SWAPS >= 2 ? ["older", "current"] : ["older"];
       for (const which of swaps) {
+        await saveRoot();
         await grade("taker", taker);
         const current = await chainLeaves();
         const input = taker
@@ -828,10 +904,26 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
             s.settled.publicInputs[4]!,
           ),
         });
+        const deadline =
+          BigInt((await ethers.provider.getBlock("latest"))!.timestamp) + 600n;
+        const approval = await signSettlement(HOT_KEY, {
+          chainId,
+          verifyingContract: await settlement.getAddress(),
+          pool: poolAddr,
+          solverId,
+          deadline,
+          publicInputs: s.settled.publicInputs,
+        });
         const rc = await (
-          await darkPool
+          await settlement
             .connect(makerSigner)
-            .kageSwap(s.settled.proof, s.settled.publicInputs)
+            .settleSwap(
+              solverId,
+              deadline,
+              approval,
+              s.settled.proof,
+              s.settled.publicInputs,
+            )
         ).wait();
         s.input.spent = true;
         await followed();
@@ -953,11 +1045,12 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
       await (
         await darkPool.connect(depositor).deposit(dp.proof, dp.publicInputs)
       ).wait();
-      // one more leaf, so an older known root exists for the planted session
+      await saveRoot();
+      // one more leaf and saved root, so an older known root exists for the planted session
       const filler = await mintSelfNote(
         evenYEphemeral(777n),
         1n,
-        await userSpendScalar(depositor.address),
+        await userSpendScalar(depositor),
         asset,
       );
       const fp = await proveDeposit({
@@ -970,7 +1063,7 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
       await (
         await darkPool.connect(depositor).deposit(fp.proof, fp.publicInputs)
       ).wait();
-      await followed();
+      await saveRoot();
 
       const perMember: Record<string, unknown> = {};
       for (const [id, s] of signerOf) {
@@ -1153,7 +1246,7 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
         far.index >= W && far.index <= near.index + W,
         `far address ${far.index}: past the first window, inside the grown one`,
       ).to.equal(true);
-      const spendScalar = await userSpendScalar(depositor.address);
+      const spendScalar = await userSpendScalar(depositor);
       const sendToGroup = async (
         seed: bigint,
         addr: { viewKey: Fr; viewPub: Point<bigint> },
@@ -1178,11 +1271,13 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
         await (
           await darkPool.connect(depositor).deposit(sp.proof, sp.publicInputs)
         ).wait();
-        await followed();
-        // a witness without a count is at the newest VERIFIED count, so the sender syncs first
-        expect((await coordinator.raven.sync()).leafCount).to.equal(
+        await saveRoot();
+        // a witness without a count is at the newest saved count, so the sender syncs first
+        const synced = await coordinator.raven.sync();
+        expect([synced.leafCount, synced.savedLeafCount]).to.deep.equal([
           srcIndex + 1,
-        );
+          srcIndex + 1,
+        ]);
         const sw = await coordinator.raven.merkleWitness(srcIndex);
         expect(sw.leaf.toBigInt()).to.equal(src.commitment.toBigInt());
         const memo = await mintIncomingMultisigNote(
@@ -1202,7 +1297,14 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
         );
         const tp = await proveTransfer({
           compliancePk: COMPLIANCE_PK,
-          recipientMultisig: { gpk: account.gpk, viewPub: addr.viewPub },
+          recipientMultisig: await frost.verifyMultisigRecipient(
+            await attestViewKeyInProcess(
+              account.gpk,
+              account.shares,
+              [...account.shares.keys()].slice(0, 2),
+              addr.viewPub,
+            ),
+          ),
           oldNote: src.note,
           spendScalar,
           oldNoteIndex: srcIndex,
@@ -1344,6 +1446,7 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
         notes: GroupNote[],
         message: (root: bigint) => Promise<bigint>,
       ) => {
+        await saveRoot();
         await coordinator.raven.sync();
         const o = await sdk.openSigningSession(
           coordinator.raven,
@@ -1447,13 +1550,7 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
           asset: asset.toBigInt(),
         }),
       );
-      const sigA = await groupSign(
-        spenders,
-        join.session,
-        account.gpk,
-        account.verificationKeys,
-      );
-      const sigB = await groupSign(
+      const joinSig = await groupSign(
         spenders,
         join.session,
         account.gpk,
@@ -1461,15 +1558,12 @@ describe("Raven smoke: Kage swap and FROST multisig on Howl's contracts", functi
       );
       const joinProof = await proveJoinMultisig({
         compliancePk: COMPLIANCE_PK,
-        gpkA: account.gpk,
-        frostRA: sigA.R as any,
-        frostZA: toFr(sigA.z),
+        gpk: account.gpk,
+        frostR: joinSig.R as any,
+        frostZ: toFr(joinSig.z),
         noteA: noteToInput(inFar.note),
         indexA: inFar.leafIndex,
         pathA: join.paths[0]!,
-        gpkB: account.gpk,
-        frostRB: sigB.R as any,
-        frostZB: toFr(sigB.z),
         noteB: noteToInput(selfFarNote.note),
         indexB: selfFarNote.leafIndex,
         pathB: join.paths[1]!,

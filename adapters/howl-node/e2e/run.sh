@@ -17,7 +17,8 @@
 #   nightly      stage sim:1 sim:2 smoke:1 smoke:2 plant:1
 #
 # The node, wasm and SDK default to this checkout's build outputs; HOWL_NODE_BIN, RAVEN_SDK and
-# RAVEN_WASM override them. Needs node 22, anvil, nargo and native bb on PATH (see the workflow).
+# RAVEN_WASM override them. Needs node 22, anvil, nargo and the native bb the pinned prover checks for, at
+# ~/.bb/bb or BB_NATIVE_PATH (see the workflow).
 set -euo pipefail
 
 E2E="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

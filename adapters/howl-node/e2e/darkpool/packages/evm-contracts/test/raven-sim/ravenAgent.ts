@@ -1,6 +1,8 @@
 // A wallet that finds its notes and its Merkle paths through a Raven Howl node, and nothing else.
 // The chain is used only to send transactions and for the reads Raven does not serve (spent set,
-// isKnownRoot). An independent ScanEngine over the chain's own logs grades it, every step.
+// isKnownRoot). An independent ScanEngine over the chain's own logs grades it, every step. A path is
+// built at the pool's newest saved root; before a spend whose inputs no saved root covers yet, the
+// wallet saves one with a `checkpoint()` call, as a wallet on a quiet pool does.
 import { ethers } from "ethers";
 import {
   DarkAccount,
@@ -73,6 +75,7 @@ export interface RavenSource {
   sync(): Promise<{
     leafCount: number;
     block: number;
+    savedLeafCount: number;
     rowsAdded: number;
     rewoundTo?: number;
   }>;
@@ -94,7 +97,7 @@ export interface RavenSource {
     root: Fr;
     leaf: Fr;
   }>;
-  readonly state: { leafCount: number; block: number };
+  readonly state: { leafCount: number; block: number; savedLeafCount: number };
   close(): void;
 }
 
@@ -165,12 +168,33 @@ export interface ReceiveAddress {
 
 export type ChainRootAt = (leafCount: number) => Promise<string | undefined>;
 
+/** A note found through Raven, with the key that opens it. */
+export type AgentNote = WalletNote & { asset: string; spendScalar: Fr };
+
+/**
+ * One dark account per agent name: the signature login derives one account per signer, so each name
+ * seeds its own recovery phrase from a per-name signature (as darkpool's own fuji-sim agents do).
+ */
+export async function agentAccount(
+  signer: ethers.Signer,
+  name: string,
+): Promise<DarkAccount> {
+  const seed = ethers.keccak256(
+    await signer.signMessage(`Hisoka Test Login ${name}`),
+  );
+  return DarkAccount.fromMnemonic(
+    ethers.Mnemonic.fromEntropy(ethers.dataSlice(seed, 0, 16)).phrase,
+  );
+}
+
 export class RavenAgent {
   account!: DarkAccount;
   keyRepo!: KeyRepository;
   chainId = 31337n;
   /** Notes found through Raven at the last discovery, keyed by leaf index. */
-  notes = new Map<number, WalletNote & { asset: string }>();
+  notes = new Map<number, AgentNote>();
+  /** `checkpoint()` calls this wallet sent to save a root over a note it spends. */
+  checkpointsSent = 0;
   readonly issued: ReceiveAddress[] = [];
   readonly witnesses: WitnessRecord[] = [];
   #selfCache = new Map<number, { eph: Fr; tag: Fr } | null>();
@@ -204,8 +228,7 @@ export class RavenAgent {
       raven,
       chainRootAt,
     );
-    const signature = await signer.signMessage(`Hisoka Test Login ${name}`);
-    a.account = await DarkAccount.fromSignature(signature);
+    a.account = await agentAccount(signer, name);
     a.chainId = (await signer.provider!.getNetwork()).chainId;
     a.keyRepo = new KeyRepository(
       a.account,
@@ -308,7 +331,7 @@ export class RavenAgent {
       discoveryView(this.raven),
       candidates,
     );
-    const next = new Map<number, WalletNote & { asset: string }>();
+    const next = new Map<number, AgentNote>();
     for (const n of result.notes) {
       const key = n.tag.toString();
       const cek = ceks.get(`${key}:${n.leafIndex}`);
@@ -379,22 +402,19 @@ export class RavenAgent {
     return total;
   }
 
-  unspent(asset: string): (WalletNote & { asset: string })[] {
+  unspent(asset: string): AgentNote[] {
     return [...this.notes.values()]
       .filter((n) => !n.spent && n.asset === ethers.getAddress(asset))
       .sort((a, b) => a.leafIndex - b.leafIndex);
   }
 
-  spentNotes(): (WalletNote & { asset: string })[] {
+  spentNotes(): AgentNote[] {
     return [...this.notes.values()].filter((n) => n.spent);
   }
 
   /** The chain's own view of this wallet, from every note event the pool emitted. */
   async oracle(): Promise<FoundNote[]> {
-    const signature = await this.signer.signMessage(
-      `Hisoka Test Login ${this.name}`,
-    );
-    const account = await DarkAccount.fromSignature(signature);
+    const account = await agentAccount(this.signer, this.name);
     const keys = new KeyRepository(
       account,
       new InMemoryEphemeralCounterStore(),
@@ -421,6 +441,33 @@ export class RavenAgent {
         incoming: n.isIncoming,
       }))
       .sort((a, b) => a.leafIndex - b.leafIndex);
+  }
+
+  /**
+   * Save a root over `leafIndex` with `checkpoint()` and wait until Raven serves it: the pool saves
+   * one on its own only at 16 pending leaves or an inserting action 10 minutes after the last.
+   */
+  async saveRootOver(leafIndex: number): Promise<void> {
+    await (await this.darkPool.connect(this.signer).checkpoint()).wait();
+    this.checkpointsSent += 1;
+    const t0 = Date.now();
+    while ((await this.raven.sync(), this.raven.state.savedLeafCount) <= leafIndex) {
+      if (Date.now() - t0 > 120_000)
+        throw new Error(
+          `${this.name}: Raven serves no saved root over leaf ${leafIndex} after checkpoint()`,
+        );
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  /**
+   * Before a spend: every input under one saved root, so all its paths are taken at one count. A
+   * root saved between two paths of one spend would put them under different roots.
+   */
+  async #cover(...inputs: AgentNote[]): Promise<void> {
+    const last = Math.max(...inputs.map((n) => Number(n.leafIndex)));
+    await this.raven.sync();
+    if (this.raven.state.savedLeafCount <= last) await this.saveRootOver(last);
   }
 
   /** Merkle paths from Raven only, checked against the pool before a proof is built on them. */
@@ -514,7 +561,7 @@ export class RavenAgent {
   }
 
   /** Raven's path for an owned note at a count the wallet picks, checked like witnessFor. */
-  async witnessAt(n: WalletNote, leafCount: number) {
+  async witnessAt(n: AgentNote, leafCount: number) {
     const w = await this.raven.merkleWitness(Number(n.leafIndex), leafCount);
     if (!w.leaf.equals(n.commitment))
       throw new Error(
@@ -543,7 +590,7 @@ export class RavenAgent {
     return this.account.getSelfSpendKey();
   }
 
-  #input(n: WalletNote) {
+  #input(n: AgentNote) {
     return {
       note: noteToInput(n.note),
       leaf: n.commitment,
@@ -552,7 +599,7 @@ export class RavenAgent {
     };
   }
 
-  pick(asset: string, min: bigint): WalletNote & { asset: string } {
+  pick(asset: string, min: bigint): AgentNote {
     const n = this.unspent(asset).find((x) => x.note.value >= min);
     if (n === undefined)
       throw new Error(
@@ -575,11 +622,12 @@ export class RavenAgent {
   }
 
   async proveWithdraw(
-    input: WalletNote,
+    input: AgentNote,
     amount: bigint,
     recipient: string,
     intentHash: Fr = toFr(0n),
   ): Promise<ProofData> {
+    await this.#cover(input);
     const [changeMint] = await this.#selfMints(1);
     const assembled = await assembleWithdraw(this.ctx(), {
       input: this.#input(input),
@@ -593,27 +641,24 @@ export class RavenAgent {
   }
 
   async proveTransfer(
-    input: WalletNote,
+    input: AgentNote,
     amount: bigint,
     to: Point<bigint>,
   ): Promise<ProofData> {
-    let memoEph = new Fr(BigInt(ethers.hexlify(ethers.randomBytes(16))));
-    while (!isEvenY(publicKey(memoEph)))
-      memoEph = new Fr(BigInt(ethers.hexlify(ethers.randomBytes(16))));
+    await this.#cover(input);
     const [changeMint] = await this.#selfMints(1);
     const assembled = await assembleTransfer(this.ctx(), {
       input: this.#input(input),
       value: amount,
       recipientInPub: to,
-      recipientInKey: toFr(0n),
       selfSpendScalar: await this.account.getSelfSpendKey(),
-      memoEph,
       changeMint: changeMint!,
     });
     return proveTransfer(assembled.inputs);
   }
 
-  async proveSplit(input: WalletNote, amountA: bigint): Promise<ProofData> {
+  async proveSplit(input: AgentNote, amountA: bigint): Promise<ProofData> {
+    await this.#cover(input);
     const selfMints = await this.#selfMints(2);
     const assembled = await assembleSplit(this.ctx(), {
       input: this.#input(input),
@@ -627,7 +672,8 @@ export class RavenAgent {
     return proveSplit(assembled.inputs);
   }
 
-  async proveJoin(a: WalletNote, b: WalletNote): Promise<ProofData> {
+  async proveJoin(a: AgentNote, b: AgentNote): Promise<ProofData> {
+    await this.#cover(a, b);
     const [selfMint] = await this.#selfMints(1);
     const assembled = await assembleJoin(this.ctx(), {
       inputA: this.#input(a),
