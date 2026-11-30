@@ -87,7 +87,10 @@ export interface MultisigFound<F, V> {
   readonly leafIndex: number;
   readonly commitment: F;
   readonly source: MultisigTagSource;
-  /** `confirmNote` on the commitment: `"unconfirmed"` until the note's block is held. */
+  /**
+   * `confirmNote` on the commitment: `"unconfirmed"` until the note's block is held, `"unsaved"`
+   * while no saved root covers it.
+   */
   readonly check: NoteCheck;
 }
 

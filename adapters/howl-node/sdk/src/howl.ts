@@ -53,6 +53,13 @@ export interface WitnessSourceOptions<F> {
   isKnownRoot(root: F): Promise<boolean>;
   /** Sees every witness built, with the pool's answer for its root, before it is accepted or refused. */
   observe?(witness: MerkleWitness<F>, knownRoot: boolean): void | Promise<void>;
+  /**
+   * One count for every witness of one spend: read `(await source.sync()).savedLeafCount` once and
+   * pass it here, so all the spend's inputs fold to the same saved root even when the pool saves a
+   * newer one between them. A note at or past it is `NotCheckpointed`. Default: the newest saved
+   * count at each witness.
+   */
+  readonly leafCount?: number;
 }
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
@@ -77,7 +84,11 @@ export function witnessSource<F>(options: WitnessSourceOptions<F>): HowlWitnessS
       if (expectedLeafIndex !== undefined && expectedLeafIndex !== leafIndex) {
         throw new RangeError(`the wallet found this commitment at leaf ${leafIndex}, not ${expectedLeafIndex}`);
       }
-      const witness = await source.merkleWitness(leafIndex);
+      const pinned = options.leafCount;
+      if (pinned !== undefined && leafIndex >= pinned) {
+        throw new HowlError("NotCheckpointed", `leaf ${leafIndex} is past the spend's saved count ${pinned}`);
+      }
+      const witness = await source.merkleWitness(leafIndex, pinned);
       if (!sameBytes(field.toBytes(witness.leaf), field.toBytes(commitment))) {
         throw new HowlError("Protocol", `leaf ${leafIndex}: the verified tree holds another commitment`);
       }
