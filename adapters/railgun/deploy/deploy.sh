@@ -49,6 +49,9 @@ Options:
                           clean stop, with its .clean-stop record beside it. Goes only into an
                           empty NAME-data; add --replace-data to discard the current data
   --replace-data          with --data-from: delete NAME-data first
+  --template FILE         config template on this host, for a list the image's own template does
+                          not serve: examples/sepolia-ppoi.toml from the tree the image was built
+                          from (default: the image's $TEMPLATE_PATH)
   --mirror-endpoint URL   upstream PPOI aggregator (default: the template's, the Railgun
                           aggregator https://ppoi.fdi.network)
   --name NAME             prefix of containers, volumes, network and units (default raven)
@@ -90,6 +93,7 @@ while (($#)); do
     --image) image=$2; shift ;;
     --hostname) hostname=$2; shift ;;
     --data-from) data_from=$2; shift ;;
+    --template) TEMPLATE_FILE=$2; shift ;;
     --replace-data) replace_data=1 ;;
     --mirror-endpoint) endpoint=$2; shift ;;
     --name) name=$2; shift ;;
@@ -142,6 +146,7 @@ if ((print_sg)); then print_sg; exit 0; fi
 [[ -n $image ]] || die "--image is required (see --help)"
 ((with_caddy == 0)) || [[ -n $hostname ]] || die "--hostname is required unless --no-caddy"
 ((replace_data == 0)) || [[ -n $data_from ]] || die "--replace-data needs --data-from"
+[[ -z $TEMPLATE_FILE || -f $TEMPLATE_FILE && -r $TEMPLATE_FILE ]] || die "--template $TEMPLATE_FILE is not a readable file"
 for tool in docker curl python3 sha256sum; do
   command -v "$tool" >/dev/null || die "$tool is not installed"
 done

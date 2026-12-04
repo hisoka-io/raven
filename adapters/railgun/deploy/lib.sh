@@ -9,6 +9,9 @@ SECRETS_DIR=/srv/raven/secrets
 CONFIG_PATH=$SECRETS_DIR/mainnet.toml
 TOKEN_PATH=$SECRETS_DIR/bearer-token
 TEMPLATE_PATH=/etc/raven-railgun/mainnet-ppoi.toml
+# deploy.sh --template: a host copy of another network's template, such as examples/sepolia-ppoi.toml
+# from the tree the image was built from. Empty reads the image's own.
+TEMPLATE_FILE=""
 # Twice the node's own 15 s stop budget, so docker never kills a final commit.
 STOP_TIMEOUT=30
 # Debug switch in the respond path: never on a served node.
@@ -103,8 +106,12 @@ worst_case_mib() {  # seats_per_instance instances
 # run this in, and a half-edited config must never be written.
 render_config() {  # image mirror_endpoint(empty keeps the template's) trusted_cidr(empty: trust none) seats
   local image=$1 endpoint=$2 trusted=$3 seats=$4 cfg
-  cfg=$(docker run --rm --network none --entrypoint cat "$image" "$TEMPLATE_PATH") \
-    || { echo "error: cannot read $TEMPLATE_PATH from $image" >&2; return 1; }
+  if [[ -n ${TEMPLATE_FILE:-} ]]; then
+    cfg=$(cat -- "$TEMPLATE_FILE") || { echo "error: cannot read $TEMPLATE_FILE" >&2; return 1; }
+  else
+    cfg=$(docker run --rm --network none --entrypoint cat "$image" "$TEMPLATE_PATH") \
+      || { echo "error: cannot read $TEMPLATE_PATH from $image" >&2; return 1; }
+  fi
   cfg=$(replace_one "$cfg" '^token = "REPLACE_ME"$' "token_file = \"$TOKEN_PATH\"") || return 1
   if grep -qE '^max_sessions_per_instance = ' <<<"$cfg"; then
     cfg=$(replace_one "$cfg" '^max_sessions_per_instance = [0-9]+$' \
