@@ -51,7 +51,10 @@ Options:
   --replace-data          with --data-from: delete NAME-data first
   --template FILE         config template on this host, for a list the image's own template does
                           not serve: examples/sepolia-ppoi.toml from the tree the image was built
-                          from (default: the image's $TEMPLATE_PATH)
+                          from (default: the image's $TEMPLATE_PATH). Pass it on every run: an
+                          upgrade that would change the installed config's chain_id is refused.
+                          The config is installed as NAME-secrets/mainnet.toml for any network
+  --change-network        allow a run that changes the installed config's chain_id
   --mirror-endpoint URL   upstream PPOI aggregator (default: the template's, the Railgun
                           aggregator https://ppoi.fdi.network)
   --name NAME             prefix of containers, volumes, network and units (default raven)
@@ -87,13 +90,14 @@ EOF
 
 image="" hostname="" data_from="" replace_data=0 endpoint="" name=raven port=8080 memory=10g
 max_sessions=1024 wait_secs=120 caddy_image=$CADDY_IMAGE_DEFAULT bind_address=0.0.0.0 http_port=80 https_port=443
-with_caddy=1 with_units=1 print_sg=0 admin_cidr="" vpc_id="" instance_id=""
+with_caddy=1 with_units=1 print_sg=0 change_network=0 admin_cidr="" vpc_id="" instance_id=""
 while (($#)); do
   case $1 in
     --image) image=$2; shift ;;
     --hostname) hostname=$2; shift ;;
     --data-from) data_from=$2; shift ;;
     --template) TEMPLATE_FILE=$2; shift ;;
+    --change-network) change_network=1 ;;
     --replace-data) replace_data=1 ;;
     --mirror-endpoint) endpoint=$2; shift ;;
     --name) name=$2; shift ;;
@@ -191,6 +195,15 @@ worst=$(worst_case_mib "$max_sessions" "$instances")
 ((worst <= memory_cap_mib)) || die "the node needs up to $worst MiB ($NODE_PEAK_MIB boot peak + \
 $max_sessions seats x $instances instances x $SEAT_KIB KiB + $HEADROOM_MIB headroom), over --memory \
 $memory; raise --memory or lower --max-sessions. The running node is untouched"
+chain_of() { awk -F' *= *' '$1 == "chain_id" { print $2; exit }' <<<"$1"; }
+new_chain=$(chain_of "$config")
+echo "config: chain_id ${new_chain:-none}, $instances instances, template ${TEMPLATE_FILE:-$TEMPLATE_PATH in the image}${TEMPLATE_FILE:+ sha256 $(sha256sum <"$TEMPLATE_FILE" | cut -c1-16)}"
+if docker volume inspect "$secrets" >/dev/null 2>&1; then
+  old_chain=$(chain_of "$(helper -v "$secrets:$SECRETS_DIR:ro" "$image" -c "cat $CONFIG_PATH 2>/dev/null" || true)")
+  [[ -z $old_chain || $old_chain == "$new_chain" || $change_network == 1 ]] || die "the installed config \
+serves chain_id $old_chain and this run would serve $new_chain: pass the --template it was installed \
+with, or --change-network. The running node is untouched"
+fi
 docker volume create "$secrets" >/dev/null
 install_secrets "$secrets" "$image" <<<"$config"
 

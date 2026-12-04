@@ -9,7 +9,7 @@ usage() {
 Usage:
   backup.sh backup --out DIR [--name NAME] [--port PORT] [--wait SECS]
   backup.sh restore --from TAR --volume VOLUME [--image IMAGE]
-  backup.sh verify --from TAR [--image IMAGE] [--name NAME] [--port PORT] [--plant-dir DIR] [--keep]
+  backup.sh verify --from TAR [--template FILE] [--image IMAGE] [--name NAME] [--port PORT] [--plant-dir DIR] [--keep]
 
 backup   Copies the data volume of the node deploy.sh runs (NAME-node, default raven-node) to
          DIR/NAME-data-<UTC time>.tar, with a .clean-stop record beside it (checksum, image,
@@ -31,6 +31,8 @@ verify   Proves an archive boots and that a mismatched dir is refused:
          2. boots the same dirs under the config for another list key: it must refuse to start.
          3. with --plant-dir DIR: puts DIR (an instance data dir another sync built) in place of
             the first instance's dir: it must refuse to start.
+         --template FILE: the host template the archive's node was deployed with (deploy.sh
+         --template), so a Sepolia archive boots under the Sepolia config.
          Removes what it created unless --keep.
 EOF
 }
@@ -49,6 +51,7 @@ while (($#)); do
     --port) port=$2; shift ;;
     --wait) wait_secs=$2; shift ;;
     --plant-dir) plant_dir=$2; shift ;;
+    --template) TEMPLATE_FILE=$2; shift ;;
     --keep) keep=1 ;;
     -h | --help) usage; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
@@ -137,7 +140,8 @@ verify() {
   say "restoring into $vol"
   restore_volume "$from" "$vol" "$image"
   # Port 9 on the container's own loopback: nothing answers, so the copy serves what it holds.
-  cfg=$(render_config "$image" "http://127.0.0.1:9" "") || die "cannot render the verify config"
+  [[ -z $TEMPLATE_FILE || -f $TEMPLATE_FILE && -r $TEMPLATE_FILE ]] || die "--template $TEMPLATE_FILE is not a readable file"
+  cfg=$(render_config "$image" "http://127.0.0.1:9" "" 1) || die "cannot render the verify config"
   docker volume create "$sec" >/dev/null
   install_secrets "$sec" "$image" <<<"$cfg"
 
