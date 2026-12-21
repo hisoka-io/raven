@@ -2295,6 +2295,7 @@ dependencies = [
  "ark-bn254",
  "ark-ff 0.5.0",
  "howl-poseidon2",
+ "sha2",
  "thiserror 2.0.18",
 ]
 
