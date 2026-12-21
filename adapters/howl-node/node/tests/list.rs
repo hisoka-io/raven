@@ -19,7 +19,7 @@ use howl_node::follow::{Follower, Step};
 use howl_node::http::{router, Served};
 use howl_node::list::LogList;
 use howl_node::NodeConfig;
-use howl_wire::list::{ListLog, LogPage, Position};
+use howl_wire::list::{seal, ListLog, LogPage, Position};
 use howl_wire::{Answer, Body, Kind};
 use raven_inspire_session::SessionStoreLimits;
 use support::{FakeChain, Http};
@@ -130,13 +130,19 @@ fn expected(run: &Run, logs: &[RawLog]) -> Vec<ListLog> {
             } else {
                 0
             };
+            let public = log.data.len() - 32 * sealed;
             ListLog {
                 block: log.block_number,
                 log_index: log.log_index,
                 address: log.address,
                 topics: log.topics.clone(),
-                data: log.data[..log.data.len() - 32 * sealed].to_vec(),
+                data: log.data[..public].to_vec(),
                 sealed: sealed as u8,
+                seal: if sealed > 0 {
+                    seal(&log.data[public..])
+                } else {
+                    [0; 16]
+                },
             }
         })
         .collect();
@@ -325,8 +331,8 @@ async fn a_restart_reads_the_list_back_before_it_serves_one() {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "a partial list");
     }
     assert!(reads > 1, "the ranges are not cut");
-    assert_eq!(node.list().await, whole);
     assert!(matches!(node.step().await, Step::Idle { .. }));
+    assert_eq!(node.list().await, whole);
     let (status, _) = node.http.get("/howl/v1/ready").await;
     assert_eq!(status, StatusCode::OK);
     drop(node);
@@ -494,6 +500,26 @@ async fn an_endpoint_that_was_down_is_read_in_full_ranges_again() {
     assert!(chain.refused_reads() > 0);
     let reads = chain.take_range_reads();
     assert!(reads < 600, "{reads} range reads");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_lost_its_endpoint_stops_serving_the_list() {
+    let run = Run::live();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut node = Node::open(dir.path(), &run, fake(&run, run.head));
+    let mut limits = howl_node::limit::Limits::new(2);
+    limits.stale_after = Duration::from_millis(300);
+    node.http = Http(router(Served::with_limits(
+        Arc::clone(&node.engine),
+        limits,
+    )));
+    node.catch_up().await;
+    assert_eq!(node.list().await, expected(&run, &run.logs));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (status, _) = node.http.get("/howl/v1/logs").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    node.catch_up().await;
+    assert_eq!(node.list().await, expected(&run, &run.logs));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -422,6 +422,7 @@ fn a_page_of_the_log_list_is_its_tables_and_its_logs() {
         topics: topics.iter().map(|t| [*t; 32]).collect(),
         data: data.to_vec(),
         sealed,
+        seal: if sealed > 0 { [0x5e; 16] } else { [0; 16] },
     };
     let logs = vec![
         log(5, 1, 0xa1, &[0xb1, 0xc1], &[0xd1, 0xd2], 5),
@@ -454,6 +455,7 @@ fn a_page_of_the_log_list_is_its_tables_and_its_logs() {
     ]);
     tail.extend([0xc1; 32]);
     tail.extend([0xd1, 0xd2]);
+    tail.extend([0x5e; 16]);
     tail.extend([
         0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 2, 0, 1, 0xff, 0xff, 0, 0, 0, 0, 0, 0,
     ]);
@@ -474,4 +476,16 @@ fn a_page_of_the_log_list_is_its_tables_and_its_logs() {
     assert!(refused(&|p| p.logs[1].log_index = 1));
     assert!(refused(&|p| p.through = 6));
     assert!(!refused(&|p| p.through = 7));
+}
+
+#[test]
+fn a_seal_is_the_first_half_of_the_sha_256_of_the_words() {
+    // SHA-256 of 160 zero bytes, by coreutils.
+    assert_eq!(
+        howl_wire::list::seal(&[0; 160]),
+        [
+            0xb3, 0x93, 0x97, 0x88, 0x42, 0xa0, 0xfa, 0x3d, 0x3e, 0x14, 0x70, 0x19, 0x6f, 0x09,
+            0x8f, 0x47
+        ]
+    );
 }

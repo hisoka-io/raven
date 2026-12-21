@@ -19,7 +19,7 @@
 //! list the chain no longer has: the caller starts that list again. A caller over a route's
 //! request rate or the session rate is answered `429`, and one that finds the body places or the
 //! respond queue full, or waits out its bound, `503`; both carry `Retry-After`, which browsers
-//! may read. A body that does not arrive within its time is answered `408`. See [`crate::limit`].
+//! may read. The log list is answered `503` too while the node is not ready. A body that does not arrive within its time is answered `408`. See [`crate::limit`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -463,6 +463,11 @@ async fn logs(
         }
         _ => return bad("since, hash and contracts go together".to_owned()).into_response(),
     };
+    // A wallet takes the list's end for the pool's: behind the head, it does better on plain logs.
+    let fresh = served.engine.freshness().read(Instant::now());
+    if !fresh.ready(served.stale_after, served.head_stall) {
+        return busy(StatusCode::SERVICE_UNAVAILABLE, Duration::from_secs(1));
+    }
     let view = served.engine.view();
     match view.logs(since) {
         ListRead::Page(page) => answer(&view, Body::Logs(page)),

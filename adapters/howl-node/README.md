@@ -3,8 +3,8 @@
 Serves Howl wallets from one pool deployment, on test networks. The node follows the pool, its keystore
 and every contract the pool names, and answers from one state at a time:
 
-- the **log list**: every log of those contracts, word for word, minus the sealed words of each note. It
-  is the same for everyone, and holds the sender records and nullifiers, so the device itself answers
+- the **log list**: every log of those contracts, word for word, with a hash in place of the sealed words
+  of each note. It is the same for everyone, and holds the sender records and nullifiers, so the device itself answers
   "is mine spent";
 - **private rows**: one 256-byte row per note with its sealed words, read by position through PIR. The
   node answers without knowing which notes are the wallet's. A batch runs under a session key uploaded
@@ -134,8 +134,8 @@ browser wallet's binary POSTs are preflighted once per session rather than once 
 batch body past its route's size is refused with `413` and never decoded. Measured on two cores
 over a local socket, each read route answered about 64,000 requests a second and a two-query
 private read about 87 a second; the request rate sits well below the first, and the permits bound
-the second. These bounds hold the node's memory and CPU whatever reaches it; telling a flood from
-wallets belongs to the proxy or filter in front of a public node.
+the second. A public node runs behind a proxy, which holds slow and idle connections and tells a flood
+from wallets; these bounds hold the node's own work.
 
 ## Container
 
@@ -240,10 +240,8 @@ A pruned endpoint serves; `howl-node check` confirms all three.
 **Endpoint calls.** Per new block near the head: its header, its logs by hash and the pool's count, with
 one read of the head per `--poll-ms`.
 
-**Sizing**, measured with 10^6 leaves on set 2 on a dense synthetic chain: a cold catch-up of 129.9 to
-135.6 s at a peak of 2.65 to 2.68 GiB resident; a restart serves again in 12.8 to 14.2 s; the
-follower trails a new block by 115 to 131 ms at the median. The data directory held 446 MB at 10^6
-leaves on set 1. Two cores and 4 GiB of memory with a 10 GB volume leave room to grow.
+**Sizing.** Measured: the node on the Sepolia pool holds 15 MB, and a list of 400,000 logs about 110 MB
+more. Each 2,048 rows add an encoded shard.
 
 **Routes to monitor.** `/howl/v1/health` for the platform's liveness probe, `/howl/v1/ready` for
 traffic and alerts, `/howl/v1/status` with the operator token for the freshness and load fields.

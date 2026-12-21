@@ -3,12 +3,17 @@
 //! A page is `through u64 | through_hash [32] | position | address_count u16 | addresses |
 //! signature_count u16 | signatures | log_count u32 | logs`, and a position is `block u64 |
 //! block_hash [32] | contracts [8]`. Each log is `block u64 | log_index u32 | address u16 |
-//! signature u16 | topic_count u8 | sealed u8 | data_len u32 | topics | data`, where `address` and
-//! `signature` index the two tables, `topics` are the ones after the signature and a log without
-//! any topic names signature `0xffff`.
+//! signature u16 | topic_count u8 | sealed u8 | data_len u32 | topics | data | seal`, where `address`
+//! and `signature` index the two tables, `topics` are the ones after the signature and a log
+//! without any topic names signature `0xffff`.
 //!
 //! `sealed` counts the 32-byte words at the end of the log's data that the page leaves out: the
-//! private row of the leaf the log inserts carries them. Nothing else of a log is left out.
+//! private row of the leaf the log inserts carries them. Nothing else of a log is left out. `seal`
+//! is there only for such a log, the first 16 bytes of the SHA-256 of those words, so a row that
+//! holds other words than the log is told apart, by its reader and by anyone who compares the list
+//! with the chain.
+
+use sha2::{Digest, Sha256};
 
 use crate::{Reader, WireError, Writer};
 
@@ -29,6 +34,20 @@ pub struct ListLog {
     pub data: Vec<u8>,
     /// Words of data left out after `data`.
     pub sealed: u8,
+    /// [`seal`] of those words; zero when none is left out.
+    pub seal: [u8; SEAL_BYTES],
+}
+
+/// Bytes of a [`seal`].
+pub const SEAL_BYTES: usize = 16;
+
+/// What the list says of the words it leaves out.
+#[must_use]
+pub fn seal(words: &[u8]) -> [u8; SEAL_BYTES] {
+    let digest: [u8; 32] = Sha256::digest(words).into();
+    let mut out = [0u8; SEAL_BYTES];
+    out.iter_mut().zip(digest).for_each(|(slot, b)| *slot = b);
+    out
 }
 
 /// How much of the list a caller holds: every log up to a block, of the contracts the pool had
@@ -108,6 +127,9 @@ impl LogPage {
                 w.bytes(topic);
             }
             w.bytes(&log.data);
+            if log.sealed > 0 {
+                w.bytes(&log.seal);
+            }
         }
     }
 
@@ -150,6 +172,11 @@ impl LogPage {
             let data = r
                 .take(usize::try_from(data_len).unwrap_or(usize::MAX))?
                 .to_vec();
+            let seal = if sealed > 0 {
+                r.array()?
+            } else {
+                [0; SEAL_BYTES]
+            };
             if block > through {
                 return Err(WireError::Invalid("a log is past the page's last block"));
             }
@@ -166,6 +193,7 @@ impl LogPage {
                 topics,
                 data,
                 sealed,
+                seal,
             });
         }
         Ok(Self {

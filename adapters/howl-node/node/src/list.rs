@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use howl_indexer::{inserts_leaf, named_contract, sealed_words, IndexError};
-use howl_wire::list::{ListLog, LogPage, Position};
+use howl_wire::list::{seal, ListLog, LogPage, Position, SEAL_BYTES};
 use sha2::{Digest, Sha256};
 
 use crate::chain::BlockLog;
@@ -291,6 +291,11 @@ fn listed(pool: [u8; 20], logged: &BlockLog) -> Listed {
             topics: log.topics.clone(),
             data: log.data.get(..public).unwrap_or_default().to_vec(),
             sealed: u8::try_from(sealed).unwrap_or(u8::MAX),
+            seal: if sealed > 0 {
+                seal(log.data.get(public..).unwrap_or_default())
+            } else {
+                [0; SEAL_BYTES]
+            },
         },
         leaf,
     }
