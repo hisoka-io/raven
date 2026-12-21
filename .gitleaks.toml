@@ -50,6 +50,11 @@ listed identifiers assigned a quoted 64-hex value. Another secret on the same
 line is a separate finding and is still reported, and an identifier that merely
 ends in a list-key name (`apiSecretlistKey`) is not cleared.
 
+A Howl pool's `keystore` is a public contract address (40 hex digits), and
+`KEYSTORE_FAILOVER` and `KEYSTORE_ADOPTED` are the public hashes of two of its
+event signatures; the word "key" is what trips the heuristic. Each is cleared
+only at its exact name and length.
+
 The path entries are build outputs plus the directories git ignores entirely.
 `gitleaks --no-git` walks the filesystem and does not read `.gitignore`, so
 without these the scan reports local scratch state that can never reach a
@@ -63,6 +68,8 @@ Do NOT add a path here that git tracks.
 regexTarget = "match"
 regexes = [
   '''^(?:_?list_key(?:_hex)?|listKey(?:Hex)?|(?:OFAC_)?LIST_KEY(?:_HEX)?)"?\s*[:=]\s*"(?:0x)?[0-9a-fA-F]{64}"$''',
+  '''(?i)^(?:HOWL_)?keystore"?\s*[:=]\s*"?0x[0-9a-f]{40}"?\s?$''',
+  '''^KEYSTORE_(?:FAILOVER|ADOPTED) = "0x[0-9a-f]{64}"$''',
 ]
 paths = [
   '''(^|/)target/''',

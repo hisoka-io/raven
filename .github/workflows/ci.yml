@@ -1124,8 +1124,8 @@ jobs:
         run: pnpm build && pnpm check-pack
         working-directory: adapters/howl-node/sdk
       # The suite with the node binary, held to tests/EXPECTED_COUNTS.json: a live suite that
-      # skips fails here. The cross-check against Howl's own wallet code needs a Howl checkout
-      # and runs locally; its output is pinned in tests/fixtures/howl-vectors.json, checked here.
+      # skips fails here. The restores by Howl's own wallet code need a Howl checkout and run in
+      # howl-e2e.yml.
       - name: pnpm test (counts held)
         env:
           HOWL_NODE_BIN: ${{ github.workspace }}/adapters/howl-node/target/release/howl-node
