@@ -12,7 +12,7 @@ use ark_bn254::Fr;
 use chain::{Fixture, Rng};
 use howl_indexer::Indexer;
 use howl_prefix_feed::PrefixIndex;
-use howl_record::{decode, CELL_BYTES, RECORD_BYTES, RECORD_KIND_INCOMING, RECORD_KIND_SELF};
+use howl_record::{decode, Kind, CELL_BYTES, RECORD_BYTES};
 use howl_store::{
     NoteStore, Recovery, StoreError, LEAF_BLOCK_ROWS, MAX_BATCH_ROWS, MAX_LOG_BYTES,
     ROWS_PER_SHARD, SHARD_BYTES,
@@ -124,18 +124,14 @@ fn a_wallet_reads_its_notes_from_the_table_the_chain_produced() {
             let record = decode(&cell_of(&store, hit.position)).expect("a note cell decodes");
             let leaf = &fixture.leaves[hit.position as usize];
             assert_eq!(u64::from(record.leaf_index), hit.position);
-            assert_eq!(record.commitment_prefix, leaf.commitment[..16]);
+            assert_eq!(record.leaf_prefix, leaf.commitment[..16]);
             // A note found under one of the wallet's own ephemerals is a self note.
             let self_tag = owner.self_keys[..own_tags]
                 .iter()
                 .any(|key| key.even_y && Some(key.x) == leaf.tag);
             assert_eq!(
-                record.record_kind,
-                if self_tag {
-                    RECORD_KIND_SELF
-                } else {
-                    RECORD_KIND_INCOMING
-                }
+                record.kind,
+                if self_tag { Kind::Own } else { Kind::Payment }
             );
         }
     }

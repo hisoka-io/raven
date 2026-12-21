@@ -21,7 +21,7 @@ use howl_node::http::{router, Served};
 use howl_node::limit::Limits;
 use howl_node::NodeConfig;
 use raven_inspire_session::SessionStoreLimits;
-use support::{extend, fixture_tree, FakeChain, Http};
+use support::{extend, fixture_tree, FakeChain, Http, KEYSTORE};
 
 const TOKEN: &str = "an-operator-token-of-32-bytes-ok";
 
@@ -30,6 +30,7 @@ fn config(dir: &std::path::Path, fixture: &Fixture) -> NodeConfig {
         data_dir: dir.to_path_buf(),
         chain_id: fixture.chain_id,
         pool: fixture.pool,
+        keystore: KEYSTORE,
         deployment_block: fixture.first_block,
         max_range: 1_000,
         sessions: SessionStoreLimits {
@@ -250,9 +251,22 @@ impl Chain for Flaky {
         self.chain.header(number).await
     }
 
-    async fn logs(&self, from: u64, to: u64) -> Result<Vec<BlockLog>, ChainError> {
+    async fn block_logs(
+        &self,
+        addresses: &[[u8; 20]],
+        block: [u8; 32],
+    ) -> Result<Vec<BlockLog>, ChainError> {
+        self.chain.block_logs(addresses, block).await
+    }
+
+    async fn logs(
+        &self,
+        addresses: &[[u8; 20]],
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<BlockLog>, ChainError> {
         self.up()?;
-        self.chain.logs(from, to).await
+        self.chain.logs(addresses, from, to).await
     }
 
     async fn leaf_count(&self, block: [u8; 32]) -> Result<Option<u64>, ChainError> {
@@ -343,8 +357,21 @@ impl Chain for Racing {
         self.chain.header(number).await
     }
 
-    async fn logs(&self, from: u64, to: u64) -> Result<Vec<BlockLog>, ChainError> {
-        self.chain.logs(from, to).await
+    async fn block_logs(
+        &self,
+        addresses: &[[u8; 20]],
+        block: [u8; 32],
+    ) -> Result<Vec<BlockLog>, ChainError> {
+        self.chain.block_logs(addresses, block).await
+    }
+
+    async fn logs(
+        &self,
+        addresses: &[[u8; 20]],
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<BlockLog>, ChainError> {
+        self.chain.logs(addresses, from, to).await
     }
 
     async fn leaf_count(&self, block: [u8; 32]) -> Result<Option<u64>, ChainError> {

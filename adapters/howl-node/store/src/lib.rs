@@ -1,7 +1,7 @@
 //! The positional Howl discovery table, durable and append-only.
 //!
 //! Row `i` belongs to tree leaf `i`. For every leaf the store keeps three things: the
-//! 256-byte `howl-note-v1` cell a wallet retrieves privately, the six-byte tag prefix it
+//! 256-byte row a wallet retrieves privately, the six-byte tag prefix it
 //! publishes, and the tree leaf itself, which it serves in blocks of [`LEAF_BLOCK_ROWS`].
 //!
 //! Cells are grouped into shards of [`ROWS_PER_SHARD`] rows, the unit a PIR engine encodes.
@@ -66,7 +66,7 @@ const LEAF_BYTES: usize = 32;
 // db2: the resume point and every mark carry the count the pool's newest saved root covers.
 const SCHEME_TAG: &str = "howl-db2";
 // Names the cell layout and the prefix rule: a directory written under another pair is refused.
-const ENCODER_LABEL: &str = "howl-note-v1+tag-low6";
+const ENCODER_LABEL: &str = "howl-note-v2+tag-low6";
 const SNAPSHOT_MAGIC: [u8; 16] = *b"HOWL-DB2-TAIL-01";
 const SHARD_MAGIC: [u8; 8] = *b"HOWLSHRD";
 const SHARD_VERSION: u32 = 1;

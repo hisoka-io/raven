@@ -14,17 +14,13 @@ use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use chain::Fixture;
-use howl_indexer::{
-    TOPIC_CHECKPOINT_SAVED, TOPIC_GENESIS_SEEDED, TOPIC_LEAF_INSERTED, TOPIC_NEW_NOTE,
-    TOPIC_NEW_PRIVATE_MEMO,
-};
 use howl_node::chain::{unhex, BlockLog, Chain, RpcChain, SELECTOR_NEXT_LEAF_INDEX};
 use howl_node::follow::Step;
 use howl_node::http::{router, Served};
 use howl_node::NodeConfig;
 use raven_inspire_session::SessionStoreLimits;
 use serde_json::{json, Value};
-use support::{extend, fixture_tree, FakeChain, Http};
+use support::{extend, fixture_tree, FakeChain, Http, KEYSTORE};
 
 fn hex(bytes: &[u8]) -> String {
     format!(
@@ -72,22 +68,20 @@ async fn endpoint(
         }
         "eth_getLogs" => {
             let filter = &params[0];
-            assert_eq!(filter["address"], json!(hex(&pool)));
-            let topics: Vec<String> = [
-                TOPIC_CHECKPOINT_SAVED,
-                TOPIC_LEAF_INSERTED,
-                TOPIC_GENESIS_SEEDED,
-                TOPIC_NEW_NOTE,
-                TOPIC_NEW_PRIVATE_MEMO,
-            ]
-            .iter()
-            .map(|t| hex(t))
-            .collect();
-            assert_eq!(filter["topics"], json!([topics]));
-            let logs = match chain
-                .logs(quantity(&filter["fromBlock"]), quantity(&filter["toBlock"]))
-                .await
-            {
+            assert_eq!(filter["address"], json!([hex(&pool), hex(&KEYSTORE)]));
+            assert!(filter.get("topics").is_none(), "every event is read");
+            let addresses = [pool, KEYSTORE];
+            let read = match filter["blockHash"].as_str() {
+                Some(hash) => {
+                    let hash = unhex(hash).expect("hex").try_into().expect("32 bytes");
+                    chain.block_logs(&addresses, hash).await
+                }
+                None => {
+                    let (from, to) = (&filter["fromBlock"], &filter["toBlock"]);
+                    chain.logs(&addresses, quantity(from), quantity(to)).await
+                }
+            };
+            let logs = match read {
                 Ok(logs) => logs,
                 Err(e) => {
                     return Json(
@@ -95,12 +89,7 @@ async fn endpoint(
                     )
                 }
             };
-            // A real endpoint filters by address; the fixture also holds another contract's logs.
-            json!(logs
-                .iter()
-                .filter(|l| l.log.address == pool)
-                .map(log_json)
-                .collect::<Vec<_>>())
+            json!(logs.iter().map(log_json).collect::<Vec<_>>())
         }
         "eth_call" => {
             assert_eq!(params[0]["to"], json!(hex(&pool)));
@@ -150,6 +139,7 @@ fn config(dir: &std::path::Path, fixture: &Fixture) -> NodeConfig {
         data_dir: dir.to_path_buf(),
         chain_id: fixture.chain_id,
         pool: fixture.pool,
+        keystore: KEYSTORE,
         deployment_block: fixture.first_block,
         max_range: 25,
         sessions: SessionStoreLimits {

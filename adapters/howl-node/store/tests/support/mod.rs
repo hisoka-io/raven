@@ -9,9 +9,8 @@
     clippy::panic
 )]
 
-use ark_bn254::Fr;
 use howl_indexer::{Batch, Checkpoint, Leaf, TREE_DEPTH};
-use howl_record::{encode, HowlNoteRecord, LAYOUT_VERSION, RECORD_KIND_INCOMING, RECORD_KIND_SELF};
+use howl_record::{encode, Kind, NoteRow};
 use howl_store::{NoteStore, LEAF_BLOCK_ROWS};
 
 pub const CHAIN_ID: u64 = 31_337;
@@ -33,40 +32,28 @@ fn word(index: u64, field: u8) -> [u8; 32] {
     out
 }
 
-fn scalar(index: u64, field: u8) -> Fr {
-    use ark_ff::PrimeField;
-    Fr::from_be_bytes_mod_order(&word(index, field))
-}
-
 pub fn leaf(index: u64) -> Leaf {
     let commitment = word(index, 1);
-    let incoming = index.is_multiple_of(3);
-    let record = HowlNoteRecord {
-        layout_version: LAYOUT_VERSION,
-        record_kind: if incoming {
-            RECORD_KIND_INCOMING
-        } else {
-            RECORD_KIND_SELF
-        },
+    let kind = match index % 3 {
+        0 => Kind::Payment,
+        1 => Kind::Own,
+        _ => Kind::Completed,
+    };
+    let mut sealed = [[0u8; 32]; 7];
+    for (slot, field) in sealed.iter_mut().zip(2..).take(kind.words()) {
+        *slot = word(index, field);
+    }
+    let row = NoteRow {
+        kind,
         leaf_index: u32::try_from(index).expect("u32"),
-        commitment_prefix: commitment[..16].try_into().expect("16 bytes"),
-        ephemeral_pk_x: if incoming {
-            scalar(index, 2)
-        } else {
-            Fr::from(0u64)
-        },
-        cek_wrap: if incoming {
-            scalar(index, 3)
-        } else {
-            Fr::from(0u64)
-        },
-        ciphertext_kept: [4, 5, 6, 7, 8].map(|field| scalar(index, field)),
+        leaf_prefix: commitment[..16].try_into().expect("16 bytes"),
+        sealed,
     };
     Leaf {
-        leaf_index: record.leaf_index,
+        leaf_index: row.leaf_index,
         commitment,
         tag: Some(word(index, 9)),
-        cell: encode(&record),
+        cell: encode(&row),
     }
 }
 

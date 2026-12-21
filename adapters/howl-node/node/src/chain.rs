@@ -3,10 +3,7 @@
 use std::fmt::Write as _;
 use std::future::Future;
 
-use howl_indexer::{
-    RawLog, TOPIC_CHECKPOINT_SAVED, TOPIC_GENESIS_SEEDED, TOPIC_LEAF_INSERTED, TOPIC_NEW_NOTE,
-    TOPIC_NEW_PRIVATE_MEMO,
-};
+use howl_indexer::RawLog;
 use serde_json::{json, Value};
 
 /// Why a chain read failed. Never carries the endpoint, which may hold a credential.
@@ -54,7 +51,7 @@ pub struct Header {
     pub parent: [u8; 32],
 }
 
-/// A pool log with the hash of the block the endpoint read it from.
+/// A log with the hash of the block the endpoint read it from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockLog {
     /// The log.
@@ -63,7 +60,7 @@ pub struct BlockLog {
     pub block_hash: [u8; 32],
 }
 
-/// The four reads that keep the node on the chain.
+/// The reads that keep the node on the chain.
 pub trait Chain: Send + Sync {
     /// Number of the newest block.
     fn head(&self) -> impl Future<Output = Result<u64, ChainError>> + Send;
@@ -82,11 +79,20 @@ pub trait Chain: Send + Sync {
         async move { Ok(self.header(number).await?.map(|header| header.hash)) }
     }
 
-    /// Every pool log of the four tree events in blocks `from..=to`.
+    /// Every log of `addresses` in blocks `from..=to`, whatever its event.
     fn logs(
         &self,
+        addresses: &[[u8; 20]],
         from: u64,
         to: u64,
+    ) -> impl Future<Output = Result<Vec<BlockLog>, ChainError>> + Send;
+
+    /// Every log of `addresses` in the block whose hash is `block`. A range read answers with
+    /// nothing for a block the endpoint has not indexed yet; a read by hash refuses.
+    fn block_logs(
+        &self,
+        addresses: &[[u8; 20]],
+        block: [u8; 32],
     ) -> impl Future<Output = Result<Vec<BlockLog>, ChainError>> + Send;
 
     /// The pool's leaf count after the block whose hash is `block`, when the source can read
@@ -100,10 +106,10 @@ pub trait Chain: Send + Sync {
     ) -> impl Future<Output = Result<Option<u64>, ChainError>> + Send;
 }
 
-/// Bytes one `eth_getLogs` answer may hold before the read is dropped and its range halved:
-/// 3 KiB for each leaf of one batch, more than an insert's logs take, so a range the table
-/// takes in one batch always fits, and a denser one costs no more than this to refuse.
-pub const LOG_BYTES_LIMIT: usize = 3 * 1024 * howl_store::MAX_BATCH_ROWS;
+/// Bytes one `eth_getLogs` answer may hold before the read is dropped and its range halved.
+/// Far more than one block's gas can log, so a read of one block always fits, and it bounds what
+/// one read costs in memory.
+pub const LOG_BYTES_LIMIT: usize = 32 << 20;
 
 /// `bytes4(keccak256("getNextLeafIndex()"))`.
 pub const SELECTOR_NEXT_LEAF_INDEX: [u8; 4] = [0x50, 0xe9, 0xb9, 0x25];
@@ -133,6 +139,10 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+fn hex_list(addresses: &[[u8; 20]]) -> Vec<String> {
+    addresses.iter().map(|address| hex(address)).collect()
 }
 
 fn quantity(n: u64) -> String {
@@ -244,6 +254,20 @@ impl RpcChain {
         })
     }
 
+    async fn get_logs(&self, filter: Value) -> Result<Vec<BlockLog>, ChainError> {
+        let result = self
+            .call_limited("eth_getLogs", filter, self.log_bytes_limit)
+            .await?;
+        let mut logs = Vec::new();
+        for log in result.as_array().ok_or(ChainError::Malformed {
+            method: "eth_getLogs",
+            what: "not a list",
+        })? {
+            logs.extend(parse_log(log)?);
+        }
+        Ok(logs)
+    }
+
     async fn call(&self, method: &'static str, params: Value) -> Result<Value, ChainError> {
         self.call_limited(method, params, usize::MAX).await
     }
@@ -351,32 +375,30 @@ impl Chain for RpcChain {
         }))
     }
 
-    async fn logs(&self, from: u64, to: u64) -> Result<Vec<BlockLog>, ChainError> {
-        let topics = [
-            TOPIC_CHECKPOINT_SAVED,
-            TOPIC_LEAF_INSERTED,
-            TOPIC_GENESIS_SEEDED,
-            TOPIC_NEW_NOTE,
-            TOPIC_NEW_PRIVATE_MEMO,
-        ]
-        .map(|topic| hex(&topic));
-        let filter = json!([{
-            "address": hex(&self.pool),
+    async fn logs(
+        &self,
+        addresses: &[[u8; 20]],
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<BlockLog>, ChainError> {
+        self.get_logs(json!([{
+            "address": hex_list(addresses),
             "fromBlock": quantity(from),
             "toBlock": quantity(to),
-            "topics": [topics],
-        }]);
-        let result = self
-            .call_limited("eth_getLogs", filter, self.log_bytes_limit)
-            .await?;
-        let mut logs = Vec::new();
-        for log in result.as_array().ok_or(ChainError::Malformed {
-            method: "eth_getLogs",
-            what: "not a list",
-        })? {
-            logs.extend(parse_log(log)?);
-        }
-        Ok(logs)
+        }]))
+        .await
+    }
+
+    async fn block_logs(
+        &self,
+        addresses: &[[u8; 20]],
+        block: [u8; 32],
+    ) -> Result<Vec<BlockLog>, ChainError> {
+        self.get_logs(json!([{
+            "address": hex_list(addresses),
+            "blockHash": hex(&block),
+        }]))
+        .await
     }
 
     async fn leaf_count(&self, block: [u8; 32]) -> Result<Option<u64>, ChainError> {

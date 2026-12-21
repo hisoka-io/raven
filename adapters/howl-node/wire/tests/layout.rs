@@ -411,3 +411,59 @@ fn set_2_batch_bytes() {
         Err(WireError::Short { .. })
     ));
 }
+
+#[test]
+fn a_page_of_the_log_list_is_its_tables_and_its_logs() {
+    use howl_wire::list::{ListLog, LogPage};
+    let log = |block, log_index, address: u8, topics: &[u8], data: &[u8], sealed| ListLog {
+        block,
+        log_index,
+        address: [address; 20],
+        topics: topics.iter().map(|t| [*t; 32]).collect(),
+        data: data.to_vec(),
+        sealed,
+    };
+    let logs = vec![
+        log(5, 1, 0xa1, &[0xb1, 0xc1], &[0xd1, 0xd2], 5),
+        log(5, 2, 0xa2, &[], &[], 0),
+        log(7, 0, 0xa1, &[0xb1], &[0xd3], 0),
+    ];
+    let page = LogPage {
+        through: 9,
+        through_hash: [0xee; 32],
+        logs,
+    };
+    let mut tail = vec![0, 0, 0, 0, 0, 0, 0, 9];
+    tail.extend([0xee; 32]);
+    tail.extend([0, 2]);
+    tail.extend([0xa1; 20]);
+    tail.extend([0xa2; 20]);
+    tail.extend([0, 1]);
+    tail.extend([0xb1; 32]);
+    tail.extend([0, 0, 0, 3]);
+    tail.extend([
+        0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 0, 1, 5, 0, 0, 0, 2,
+    ]);
+    tail.extend([0xc1; 32]);
+    tail.extend([0xd1, 0xd2]);
+    tail.extend([
+        0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 2, 0, 1, 0xff, 0xff, 0, 0, 0, 0, 0, 0,
+    ]);
+    tail.extend([
+        0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xd3,
+    ]);
+    pinned(Body::Logs(page.clone()), 9, &tail);
+
+    let refused = |change: &dyn Fn(&mut LogPage)| {
+        let mut other = page.clone();
+        change(&mut other);
+        matches!(
+            Answer::decode(&answer(Body::Logs(other)).encode()),
+            Err(WireError::Invalid(_))
+        )
+    };
+    assert!(refused(&|p| p.logs.swap(0, 1)));
+    assert!(refused(&|p| p.logs[1].log_index = 1));
+    assert!(refused(&|p| p.through = 6));
+    assert!(!refused(&|p| p.through = 7));
+}

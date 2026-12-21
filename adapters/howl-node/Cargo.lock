@@ -642,8 +642,6 @@ dependencies = [
 name = "howl-record"
 version = "0.1.0-alpha.0"
 dependencies = [
- "ark-bn254",
- "ark-ff",
  "thiserror",
 ]
 

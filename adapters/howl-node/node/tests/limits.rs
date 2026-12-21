@@ -23,7 +23,7 @@ use howl_node::limit::{Limits, Rate};
 use howl_node::NodeConfig;
 use http_body_util::BodyExt;
 use raven_inspire_session::SessionStoreLimits;
-use support::{request, FakeChain, Http, Reader};
+use support::{request, FakeChain, Http, Reader, KEYSTORE};
 use tower::ServiceExt;
 
 const TOKEN: &str = "an-operator-token-of-32-bytes-ok";
@@ -40,6 +40,7 @@ async fn node(max_sessions: usize) -> Node {
         data_dir: dir.path().to_path_buf(),
         chain_id: fixture.chain_id,
         pool: fixture.pool,
+        keystore: KEYSTORE,
         deployment_block: fixture.first_block,
         max_range: 1_000,
         sessions: SessionStoreLimits {

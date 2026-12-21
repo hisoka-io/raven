@@ -17,7 +17,7 @@ use howl_node::NodeConfig;
 use howl_wire::{Answer, Body, HEADER_BYTES};
 use raven_inspire_session::SessionStoreLimits;
 use sha2::{Digest, Sha256};
-use support::{FakeChain, Http, Reader};
+use support::{FakeChain, Http, Reader, KEYSTORE};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -72,6 +72,7 @@ async fn every_route_answers_the_pinned_bytes() {
         data_dir: dir.path().to_path_buf(),
         chain_id: fixture.chain_id,
         pool: fixture.pool,
+        keystore: KEYSTORE,
         deployment_block: fixture.first_block,
         max_range: 40,
         sessions: SessionStoreLimits {
@@ -189,6 +190,7 @@ async fn fixture_http(set: u16, dir: &std::path::Path) -> (Fixture, Http) {
         data_dir: dir.to_path_buf(),
         chain_id: fixture.chain_id,
         pool: fixture.pool,
+        keystore: KEYSTORE,
         deployment_block: fixture.first_block,
         max_range: 40,
         sessions: SessionStoreLimits {
@@ -238,7 +240,7 @@ fn shard_0(fixture: &Fixture) -> Vec<u8> {
 }
 
 // An inline read of leaf 5 by the client of seed [9; 32]; equal above to the library's own bytes.
-const PINNED_SET_2_NOTES: &str = "0a49d396a4b1b8749fedea9303618f07c7f12bbd74f67961878b8acfeb5aedb3";
+const PINNED_SET_2_NOTES: &str = "707b8a461e109a0e7dbb6b6c0e59c1484187b3fb058ce5f861b36f73ae02cbf3";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn set_2_answers_the_same_routes_under_its_own_id_and_reads_byte_exact() {

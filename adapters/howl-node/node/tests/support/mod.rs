@@ -19,15 +19,8 @@ use axum::body::Body as HttpBody;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use howl_indexer::{
-    RawLog, TOPIC_CHECKPOINT_SAVED, TOPIC_GENESIS_SEEDED, TOPIC_NEW_NOTE, TOPIC_NEW_PRIVATE_MEMO,
+    inserts_leaf as is_leaf, RawLog, TOPIC_CHECKPOINT_SAVED, TOPIC_NEW_NOTE, TOPIC_NEW_PRIVATE_MEMO,
 };
-
-/// Whether `log` inserts a leaf.
-pub fn is_leaf(log: &RawLog) -> bool {
-    log.topics
-        .first()
-        .is_some_and(|t| [TOPIC_GENESIS_SEEDED, TOPIC_NEW_NOTE, TOPIC_NEW_PRIVATE_MEMO].contains(t))
-}
 use howl_node::chain::{BlockLog, Chain, ChainError, Header};
 use howl_wire::{Answer, Body, RequestPrefix, PARAM_SET_D2048_CELL256};
 use http_body_util::BodyExt;
@@ -39,6 +32,9 @@ use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 use crate::chain::{Fixture, Rng};
+
+/// A keystore no fixture log comes from.
+pub const KEYSTORE: [u8; 20] = [0x4b; 20];
 
 pub fn scalar(bytes: &[u8; 32]) -> Fr {
     Fr::from_be_bytes_mod_order(bytes)
@@ -360,7 +356,30 @@ impl Chain for FakeChain {
         }))
     }
 
-    async fn logs(&self, from: u64, to: u64) -> Result<Vec<BlockLog>, ChainError> {
+    async fn block_logs(
+        &self,
+        addresses: &[[u8; 20]],
+        block: [u8; 32],
+    ) -> Result<Vec<BlockLog>, ChainError> {
+        let number = {
+            let inner = self.0.lock().expect("lock");
+            (0..=inner.head).find(|n| Self::answered(&inner, *n) == block)
+        };
+        match number {
+            Some(number) => self.logs(addresses, number, number).await,
+            None => Err(ChainError::Rpc {
+                method: "eth_getLogs",
+                message: "unknown block".to_owned(),
+            }),
+        }
+    }
+
+    async fn logs(
+        &self,
+        addresses: &[[u8; 20]],
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<BlockLog>, ChainError> {
         let mut inner = self.0.lock().expect("lock");
         let to = to.min(inner.head);
         let fork = inner.logs_from_fork.take();
@@ -380,6 +399,7 @@ impl Chain for FakeChain {
             .filter(|log| log.block_number < cut)
             .chain(&extra)
             .filter(|log| (from..=to).contains(&log.block_number))
+            .filter(|log| addresses.contains(&log.address))
             .map(place)
             .collect();
         if let Some(cap) = inner.logs_cap.filter(|cap| read.len() > *cap) {
@@ -500,7 +520,8 @@ pub fn extend_saving(
                 data.extend_from_slice(&random_scalar(&mut rng));
                 vec![TOPIC_NEW_PRIVATE_MEMO, word(index), commitment, tag]
             };
-            for _ in 0..7 {
+            let sealed = if index.is_multiple_of(2) { 5 } else { 7 };
+            for _ in 0..sealed {
                 data.extend_from_slice(&random_scalar(&mut rng));
             }
             logs.push(RawLog {

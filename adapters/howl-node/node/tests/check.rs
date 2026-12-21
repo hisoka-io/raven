@@ -6,15 +6,14 @@
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
-use howl_indexer::{
-    TOPIC_CHECKPOINT_SAVED, TOPIC_GENESIS_SEEDED, TOPIC_LEAF_INSERTED, TOPIC_NEW_NOTE,
-};
+use howl_indexer::{TOPIC_CHECKPOINT_SAVED, TOPIC_GENESIS_SEEDED, TOPIC_NEW_NOTE};
 use howl_node::chain::{unhex, RpcChain};
 use howl_node::check::{check, Expect, Finding};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const POOL: [u8; 20] = [0x11; 20];
+const KEYSTORE: [u8; 20] = [0x12; 20];
 const CHAIN_ID: u64 = 421_614;
 const DEPLOYED: u64 = 1_000;
 const HEAD: u64 = 5_000;
@@ -28,8 +27,8 @@ enum Fault {
     PrunedLogs,
     Unfiltered,
     NoPool,
-    /// A pool that saved a root per insertion.
-    OldPool,
+    /// Logs by range only.
+    NoLogsByHash,
     /// The genesis leaf without the root the pool saved over it.
     RootDropped,
 }
@@ -107,6 +106,12 @@ async fn endpoint(State(fault): State<Fault>, Json(request): Json<Value>) -> Jso
                 json!(hex(&[[0u8; 31].as_slice(), &[3]].concat()))
             }
         }
+        "eth_getLogs" if params[0].get("blockHash").is_some() => {
+            if fault == Fault::NoLogsByHash {
+                return error("invalid filter");
+            }
+            json!([])
+        }
         "eth_getLogs" => {
             let from = quantity(&params[0]["fromBlock"]);
             let to = quantity(&params[0]["toBlock"]);
@@ -117,7 +122,6 @@ async fn endpoint(State(fault): State<Fault>, Json(request): Json<Value>) -> Jso
                 return error("history has been pruned for this block");
             }
             let root = match fault {
-                Fault::OldPool => vec![log(DEPLOYED, TOPIC_LEAF_INSERTED, POOL)],
                 Fault::RootDropped => Vec::new(),
                 _ => vec![log(DEPLOYED, TOPIC_CHECKPOINT_SAVED, POOL)],
             };
@@ -147,6 +151,7 @@ async fn run(fault: Fault) -> Vec<Finding> {
         &Expect {
             chain_id: CHAIN_ID,
             pool: POOL,
+            keystore: KEYSTORE,
             deployment_block: DEPLOYED,
             walk_blocks: 64,
         },
@@ -170,25 +175,16 @@ async fn a_usable_endpoint_passes_every_check() {
             "head",
             "call_by_hash",
             "state_at_walk_depth",
+            "logs_by_hash",
             "logs_from_deployment",
-            "event_filter"
+            "address_filter",
+            "genesis"
         ]
     );
-    let logs = &findings[4].detail;
+    let logs = &findings[5].detail;
     assert!(
         logs.starts_with("blocks 1000..="),
         "halved to the range cap: {logs}"
-    );
-    assert_eq!(
-        findings[5].detail, "present: CheckpointSaved, GenesisSeeded, NewNote",
-        "{findings:?}"
-    );
-
-    let old = run(Fault::OldPool).await;
-    assert_eq!(failed(&old), Vec::<&str>::new(), "{old:?}");
-    assert_eq!(
-        old[5].detail,
-        "present: LeafInserted, GenesisSeeded, NewNote"
     );
 }
 
@@ -202,9 +198,10 @@ async fn each_endpoint_fault_fails_the_check_that_names_it() {
         ),
         (Fault::PrunedState, vec!["state_at_walk_depth"]),
         (Fault::PrunedLogs, vec!["logs_from_deployment"]),
-        (Fault::Unfiltered, vec!["event_filter"]),
+        (Fault::NoLogsByHash, vec!["logs_by_hash"]),
+        (Fault::Unfiltered, vec!["address_filter"]),
         (Fault::NoPool, vec!["call_by_hash", "state_at_walk_depth"]),
-        (Fault::RootDropped, vec!["event_filter"]),
+        (Fault::RootDropped, vec!["genesis"]),
     ] {
         let findings = run(fault).await;
         assert_eq!(failed(&findings), names, "{fault:?}: {findings:?}");

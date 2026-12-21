@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use howl_store::{NoteStore, StoreError, ROWS_PER_SHARD, SHARD_BYTES};
+use howl_wire::list::LogPage;
 use howl_wire::tree::{Node, BLOCK_LEAVES};
 use howl_wire::{
     Answer, Body, LeafBlock, P16Batch, PrefixSegment, UpperNodes, CELL_BYTES, LADDER,
@@ -37,6 +38,7 @@ use raven_inspire::{
 use raven_inspire_session::{BoundedSessionStore, SessionStoreLimits};
 
 use crate::fresh::Freshness;
+use crate::list::{LogList, PAGE_BYTES};
 use crate::single::Single;
 
 /// Rows of one feed segment, as the feed crate cuts them.
@@ -543,6 +545,21 @@ pub struct View {
     upper: Arc<[Node]>,
     /// The encoded shards, in order.
     pub shards: Vec<Arc<ShardServe>>,
+    /// The public list up to `block`; `None` until it has been read back after a start.
+    list: Option<Arc<LogList>>,
+    /// Blocks whose hash the table vouches for, `block`'s last.
+    marks: Vec<(u64, [u8; 32])>,
+}
+
+/// What a read of the public list finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListRead {
+    /// The logs after the caller's position.
+    Page(LogPage),
+    /// The caller's position is not one of this list: it starts again from the first block.
+    Unknown,
+    /// The list is still being read from the chain.
+    NotYet,
 }
 
 impl View {
@@ -557,6 +574,18 @@ impl View {
             saved_leaf_count: self.saved_leaf_count,
             body,
         }
+    }
+
+    /// The public list after `since`, a block and its hash, or from its start.
+    #[must_use]
+    pub fn logs(&self, since: Option<(u64, [u8; 32])>) -> ListRead {
+        let (Some(list), Some((_, tip))) = (&self.list, self.marks.last()) else {
+            return ListRead::NotYet;
+        };
+        if since.is_some_and(|(block, hash)| !list.continues(block, &hash, &self.marks)) {
+            return ListRead::Unknown;
+        }
+        ListRead::Page(list.page(since.map(|(block, _)| block), *tip, PAGE_BYTES))
     }
 
     /// Feed rows from `since` to the next segment boundary or the end; `None` past the end.
@@ -726,14 +755,26 @@ impl Engine {
     ///
     /// # Errors
     /// [`EngineError`] when a shard cannot be read or encoded; the current view stays.
-    pub fn refresh(&self, store: &NoteStore, upper: &[Node], from: u64) -> Result<(), EngineError> {
+    pub fn refresh(
+        &self,
+        store: &NoteStore,
+        upper: &[Node],
+        list: &Arc<LogList>,
+        from: u64,
+    ) -> Result<(), EngineError> {
         let from = from.min(self.unpublished.fetch_min(from, Ordering::Relaxed));
-        self.rebuild(store, upper, from)?;
+        self.rebuild(store, upper, list, from)?;
         self.unpublished.store(u64::MAX, Ordering::Relaxed);
         Ok(())
     }
 
-    fn rebuild(&self, store: &NoteStore, upper: &[Node], from: u64) -> Result<(), EngineError> {
+    fn rebuild(
+        &self,
+        store: &NoteStore,
+        upper: &[Node],
+        list: &Arc<LogList>,
+        from: u64,
+    ) -> Result<(), EngineError> {
         #[cfg(feature = "fault-injection")]
         if self.fail_next_refresh.swap(false, Ordering::SeqCst) {
             return Err(EngineError::Scheme("injected refresh failure".to_owned()));
@@ -817,6 +858,14 @@ impl Engine {
             blocks,
             upper: Arc::from(upper),
             shards,
+            // Rows and list are served at one block or the list is not served.
+            list: (list.through() == resume.final_block && resume.final_block.is_some())
+                .then(|| Arc::clone(list)),
+            marks: store
+                .marks()
+                .iter()
+                .map(|mark| (mark.block, mark.hash))
+                .collect(),
         }));
         Ok(())
     }

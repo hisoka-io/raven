@@ -2,17 +2,20 @@
 //!
 //! ```text
 //! HOWL_NODE_RPC_URL=<endpoint> howl-node --data-dir DIR --chain-id N --pool 0x.. \
-//!     --deployment-block N [--listen 127.0.0.1:8645] [--poll-ms 2000] [--max-range 50000] \
+//!     --keystore 0x.. --deployment-block N [--listen 127.0.0.1:8645] [--poll-ms 2000] [--max-range 50000] \
 //!     [--max-sessions 2048] [--session-ttl-secs 3600] [--concurrent N] [--param-set 2|1]
 //!     [--walk-blocks 64] [--respond-threads N] [--rate 5000] [--rate-burst 10000]
 //!     [--session-rate 4] [--session-burst 64] [--queued N] [--permit-wait-ms 20000]
 //!     [--bodies N] [--body-timeout-ms 30000] [--stale-after-secs 120] [--head-stall-secs N]
-//! HOWL_NODE_RPC_URL=<endpoint> howl-node check --chain-id N --pool 0x.. --deployment-block N \
-//!     [--walk-blocks 64]
+//! HOWL_NODE_RPC_URL=<endpoint> howl-node check --chain-id N --pool 0x.. --keystore 0x.. \
+//!     --deployment-block N [--walk-blocks 64]
 //! ```
 //!
 //! `check` makes the follower's reads once and prints which the endpoint answers; it exits
 //! non-zero when one fails.
+//!
+//! `--keystore` is the keystore the pool was initialised with, and `--deployment-block` the block
+//! the first of the two contracts was deployed in.
 //!
 //! `--param-set` picks the scheme served: 2 (the default) or the older 1.
 //!
@@ -57,10 +60,17 @@ struct Args {
     limits: Limits,
 }
 
+fn address(flag: &str, text: &str) -> Result<[u8; 20], String> {
+    unhex(text)
+        .and_then(|bytes| <[u8; 20]>::try_from(bytes).ok())
+        .ok_or_else(|| format!("{flag}: not a 20-byte 0x address"))
+}
+
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut data_dir = None;
     let mut chain_id = None;
     let mut pool = None;
+    let mut keystore = None;
     let mut deployment_block = None;
     let mut listen: SocketAddr = ([127, 0, 0, 1], 8645).into();
     let mut poll = Duration::from_millis(2_000);
@@ -93,13 +103,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         match flag.as_str() {
             "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
             "--chain-id" => chain_id = Some(number(value()?)?),
-            "--pool" => {
-                pool = Some(
-                    unhex(&value()?)
-                        .and_then(|bytes| <[u8; 20]>::try_from(bytes).ok())
-                        .ok_or("--pool: not a 20-byte 0x address")?,
-                );
-            }
+            "--pool" => pool = Some(address(&flag, &value()?)?),
+            "--keystore" => keystore = Some(address(&flag, &value()?)?),
             "--deployment-block" => deployment_block = Some(number(value()?)?),
             "--listen" => listen = value()?.parse().map_err(|_| "--listen: not an address")?,
             "--poll-ms" => poll = Duration::from_millis(number(value()?)?),
@@ -175,6 +180,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             data_dir: data_dir.ok_or("--data-dir is required")?,
             chain_id: chain_id.ok_or("--chain-id is required")?,
             pool: pool.ok_or("--pool is required")?,
+            keystore: keystore.ok_or("--keystore is required")?,
             deployment_block: deployment_block.ok_or("--deployment-block is required")?,
             max_range,
             sessions,
@@ -189,7 +195,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
 }
 
 fn parse_check(mut args: impl Iterator<Item = String>) -> Result<Expect, String> {
-    let (mut chain_id, mut pool, mut deployment_block) = (None, None, None);
+    let (mut chain_id, mut pool, mut keystore, mut deployment_block) = (None, None, None, None);
     let mut walk_blocks = howl_node::follow::WALK_BLOCKS;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -200,13 +206,8 @@ fn parse_check(mut args: impl Iterator<Item = String>) -> Result<Expect, String>
         };
         match flag.as_str() {
             "--chain-id" => chain_id = Some(number()?),
-            "--pool" => {
-                pool = Some(
-                    unhex(&value)
-                        .and_then(|bytes| <[u8; 20]>::try_from(bytes).ok())
-                        .ok_or("--pool: not a 20-byte 0x address")?,
-                );
-            }
+            "--pool" => pool = Some(address(&flag, &value)?),
+            "--keystore" => keystore = Some(address(&flag, &value)?),
             "--deployment-block" => deployment_block = Some(number()?),
             "--walk-blocks" => walk_blocks = number()?.max(1),
             other => return Err(format!("check: unknown argument {other}")),
@@ -215,6 +216,7 @@ fn parse_check(mut args: impl Iterator<Item = String>) -> Result<Expect, String>
     Ok(Expect {
         chain_id: chain_id.ok_or("--chain-id is required")?,
         pool: pool.ok_or("--pool is required")?,
+        keystore: keystore.ok_or("--keystore is required")?,
         deployment_block: deployment_block.ok_or("--deployment-block is required")?,
         walk_blocks,
     })
@@ -360,6 +362,8 @@ mod tests {
             "1",
             "--pool",
             pool.as_str(),
+            "--keystore",
+            pool.as_str(),
             "--deployment-block",
             "5",
         ];
@@ -468,6 +472,8 @@ mod tests {
                 "--chain-id",
                 "421614",
                 "--pool",
+                pool.as_str(),
+                "--keystore",
                 pool.as_str(),
                 "--deployment-block",
                 "5",

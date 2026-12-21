@@ -7,6 +7,7 @@
 //! | `GET /howl/v1/block/{b}` | the leaves of block `b` present at the answer's leaf count |
 //! | `GET /howl/v1/upper?since=K` | level-10 nodes of full blocks from `K` |
 //! | `GET /howl/v1/sync?since=N&upper=K&held=H` | the feed from `N`, the upper nodes from `K` and the newest block's leaves from `H` |
+//! | `GET /howl/v1/logs?since=B&hash=H` | the public list after block `B`, whose hash is `H`; from its start without them |
 //! | `POST /howl/v1/session` | seat a packing key; returns a handle |
 //! | `POST /howl/v1/notes` | answer a padded batch, by handle or with the key inline |
 //! | `GET /howl/v1/health` | plain text: the leaf count, block and shards served; `200` while the node runs |
@@ -14,7 +15,8 @@
 //! | `GET /howl/v1/status` | plain text for the operator, under a bearer token: freshness, seats, refusals |
 //!
 //! A read that names a position past the node's state is refused with `409` and a
-//! [`Body::Stale`] answer whose header says where the node stands. A caller over a route's
+//! [`Body::Stale`] answer whose header says where the node stands, and so is a position in the log
+//! list the chain no longer has: the caller starts that list again. A caller over a route's
 //! request rate or the session rate is answered `429`, and one that finds the body places or the
 //! respond queue full, or waits out its bound, `503`; both carry `Retry-After`, which browsers
 //! may read. A body that does not arrive within its time is answered `408`. See [`crate::limit`].
@@ -39,7 +41,8 @@ use http_body_util::{BodyExt, LengthLimitError, Limited};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-use crate::engine::{Engine, Pir, Refusal, View};
+use crate::chain::unhex;
+use crate::engine::{Engine, ListRead, Pir, Refusal, View};
 use crate::limit::{operator_token_matches, retry_after_secs, Bucket, Limits};
 
 const PARAMS: &str = "/howl/v1/params";
@@ -47,6 +50,7 @@ const PREFIXES: &str = "/howl/v1/prefixes";
 const BLOCK: &str = "/howl/v1/block/:index";
 const UPPER: &str = "/howl/v1/upper";
 const SYNC: &str = "/howl/v1/sync";
+const LOGS: &str = "/howl/v1/logs";
 const NOTES: &str = "/howl/v1/notes";
 const HEALTH: &str = "/howl/v1/health";
 const READY: &str = "/howl/v1/ready";
@@ -54,7 +58,7 @@ const STATUS: &str = "/howl/v1/status";
 const SESSION: &str = "/howl/v1/session";
 
 /// The routes under the request rate, each with a bucket of its own.
-const RATED: [&str; 6] = [PARAMS, PREFIXES, BLOCK, UPPER, SYNC, NOTES];
+const RATED: [&str; 7] = [PARAMS, PREFIXES, BLOCK, UPPER, SYNC, LOGS, NOTES];
 
 /// Shared state of the routes.
 #[derive(Debug)]
@@ -343,6 +347,7 @@ pub fn router(served: Arc<Served>) -> Router {
         .route(BLOCK, get(block))
         .route(UPPER, get(upper))
         .route(SYNC, get(sync))
+        .route(LOGS, get(logs))
         .route(SESSION, post(session))
         .route(NOTES, post(notes))
         .route(HEALTH, get(health))
@@ -430,6 +435,30 @@ async fn sync(
             },
         ),
         _ => stale(&view),
+    }
+}
+
+async fn logs(
+    State(served): State<Arc<Served>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let since = match (query.contains_key("since"), query.get("hash")) {
+        (false, None) => None,
+        (true, Some(hash)) => {
+            let hash = unhex(hash).and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+            match (number(&query, "since"), hash) {
+                (Ok(block), Some(hash)) => Some((block, hash)),
+                (Err(bad), _) => return bad.into_response(),
+                (_, None) => return bad("hash is not 32 bytes".to_owned()).into_response(),
+            }
+        }
+        _ => return bad("since and hash go together".to_owned()).into_response(),
+    };
+    let view = served.engine.view();
+    match view.logs(since) {
+        ListRead::Page(page) => answer(&view, Body::Logs(page)),
+        ListRead::Unknown => stale(&view),
+        ListRead::NotYet => busy(StatusCode::SERVICE_UNAVAILABLE, Duration::from_secs(1)),
     }
 }
 

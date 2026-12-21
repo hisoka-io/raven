@@ -1,8 +1,8 @@
 //! The Howl node: follows a pool on chain, keeps its discovery table, and serves wallets.
 //!
-//! [`follow::Follower`] reads the pool's tree events into the table as blocks arrive,
-//! [`engine::Engine`] publishes the table as one view at a time, and [`http::router`]
-//! answers the wire in `howl-wire` from the view.
+//! [`follow::Follower`] reads the pool's logs into the table and the public [`list`] as blocks
+//! arrive, [`engine::Engine`] publishes both as one view at a time, and [`http::router`] answers
+//! the wire in `howl-wire` from the view.
 
 #![deny(missing_docs)]
 
@@ -13,6 +13,7 @@ pub mod follow;
 pub mod fresh;
 pub mod http;
 pub mod limit;
+pub mod list;
 mod single;
 
 use std::path::PathBuf;
@@ -51,7 +52,9 @@ pub struct NodeConfig {
     pub chain_id: u64,
     /// The pool's address.
     pub pool: [u8; 20],
-    /// Block the pool was deployed in.
+    /// The keystore the pool was initialised with.
+    pub keystore: [u8; 20],
+    /// Block the first of the two was deployed in.
     pub deployment_block: u64,
     /// Blocks one logs read asks for at most; a read the endpoint refuses is halved.
     pub max_range: u64,
@@ -128,11 +131,12 @@ pub fn open_with<C: Chain>(
         chain,
         store,
         config.indexer(),
+        config.keystore,
         config.max_range,
         tuning.walk_blocks,
     )?;
     let engine = Arc::new(Engine::new(pir));
-    engine.refresh(follower.store(), follower.upper(), 0)?;
+    engine.refresh(follower.store(), follower.upper(), follower.list(), 0)?;
     Ok((follower, engine))
 }
 
@@ -147,13 +151,32 @@ pub fn publish<C: Chain>(
 ) -> Result<(), EngineError> {
     match step {
         Step::Read { leaves, .. } | Step::Rewound { leaves, .. } => {
-            engine.refresh(follower.store(), follower.upper(), leaves.start)?;
+            engine.refresh(
+                follower.store(),
+                follower.upper(),
+                follower.list(),
+                leaves.start,
+            )?;
+        }
+        // The rows did not change; the list that goes with them is whole.
+        Step::Listed { done: true, .. } => {
+            engine.refresh(
+                follower.store(),
+                follower.upper(),
+                follower.list(),
+                u64::MAX,
+            )?;
         }
         // A refresh that failed is retried with the range it was asked for.
-        Step::Idle { .. } | Step::Moved if engine.unpublished() => {
-            engine.refresh(follower.store(), follower.upper(), u64::MAX)?;
+        Step::Idle { .. } | Step::Moved | Step::Listed { .. } if engine.unpublished() => {
+            engine.refresh(
+                follower.store(),
+                follower.upper(),
+                follower.list(),
+                u64::MAX,
+            )?;
         }
-        Step::Idle { .. } | Step::Moved => {}
+        Step::Idle { .. } | Step::Moved | Step::Listed { .. } => {}
     }
     let head = follower.head_seen();
     engine
@@ -176,7 +199,7 @@ pub fn publish_failed<C: Chain>(
     engine.freshness().failed();
     if error.rewound().is_some() || engine.unpublished() {
         let from = error.rewound().unwrap_or(u64::MAX);
-        engine.refresh(follower.store(), follower.upper(), from)?;
+        engine.refresh(follower.store(), follower.upper(), follower.list(), from)?;
     }
     Ok(())
 }
@@ -186,7 +209,7 @@ fn at_head(step: &Step, head: Option<u64>) -> bool {
     match step {
         Step::Idle { .. } => true,
         Step::Read { block, .. } => head.is_some_and(|head| *block >= head),
-        Step::Rewound { .. } | Step::Moved => false,
+        Step::Rewound { .. } | Step::Moved | Step::Listed { .. } => false,
     }
 }
 
@@ -234,6 +257,10 @@ pub fn follow_until<C: Chain>(
                             dropped = leaves.end - leaves.start,
                             "chain reorganised; table rewound"
                         );
+                        Duration::ZERO
+                    }
+                    Step::Listed { block, done } => {
+                        tracing::info!(block, done, "public list read");
                         Duration::ZERO
                     }
                     Step::Idle { .. } | Step::Moved => poll,

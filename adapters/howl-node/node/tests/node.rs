@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use chain::{Fixture, Rng};
-use howl_indexer::{RawLog, TOPIC_CHECKPOINT_SAVED, TOPIC_LEAF_INSERTED};
+use howl_indexer::{RawLog, TOPIC_CHECKPOINT_SAVED};
 use howl_node::engine::Engine;
 use howl_node::follow::{Follower, Step};
 use howl_node::http::{router, Served};
@@ -27,6 +27,7 @@ use howl_wire::{Answer, Body, Kind};
 use raven_inspire_session::SessionStoreLimits;
 use support::{
     extend, extend_saving, fixture_tree, root_of, scalar, FakeChain, Http, LeanTree, Reader,
+    KEYSTORE,
 };
 
 struct TestNode {
@@ -40,6 +41,7 @@ fn config(dir: &std::path::Path, fixture: &Fixture, ttl: Duration) -> NodeConfig
         data_dir: dir.to_path_buf(),
         chain_id: fixture.chain_id,
         pool: fixture.pool,
+        keystore: KEYSTORE,
         deployment_block: fixture.first_block,
         max_range: 40,
         sessions: SessionStoreLimits {
@@ -124,17 +126,12 @@ impl TestNode {
     }
 }
 
-/// Every root the pool saved in `logs`, by the count it covers: `LeafInserted(i)` covers
-/// `i + 1` leaves, `CheckpointSaved` names its count.
+/// Every root the pool saved in `logs`, by the count it covers.
 fn chain_roots(pool: [u8; 20], logs: &[RawLog]) -> HashMap<u64, [u8; 32]> {
     let count = |word: &[u8]| u64::from_be_bytes(word[24..32].try_into().expect("8"));
     logs.iter()
         .filter(|log| log.address == pool)
         .filter_map(|log| match log.topics.first() {
-            Some(&TOPIC_LEAF_INSERTED) => Some((
-                count(&log.topics[1]) + 1,
-                log.data[32..64].try_into().expect("32"),
-            )),
             Some(&TOPIC_CHECKPOINT_SAVED) => Some((count(&log.data), log.topics[1])),
             _ => None,
         })
@@ -1072,7 +1069,7 @@ async fn a_deployment_block_before_the_pools_code_is_read_as_no_leaves() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_walked_read_cut_past_the_walk_reads_no_state_deeper_than_it() {
+async fn a_walked_read_asks_block_by_block_and_reads_state_only_at_the_head() {
     let fixture = Fixture::load();
     let walk = howl_node::follow::WALK_BLOCKS;
     // A quiet stretch grows the range past twice the walk; then one leaf in each of 2w - 1 blocks.
@@ -1095,17 +1092,18 @@ async fn a_walked_read_cut_past_the_walk_reads_no_state_deeper_than_it() {
     config.max_range = 50_000;
     let mut node = TestNode::start_with(config, chain.clone());
     node.catch_up().await;
-    // The endpoint answers at most 100 logs: the whole stretch is halved twice, to 31 blocks,
-    // whose end lies 96 blocks below the head.
+    // The endpoint refuses the stretch as one range; its blocks one by one, it answers.
     chain.cap_logs(100);
     chain.set_head(ext.last_block);
+    let (held, counts) = (fixture.leaves.len() as u64, chain.count_reads());
     let step = node.step().await;
-    assert_eq!(chain.refused_reads(), 2);
+    assert_eq!(chain.refused_reads(), 0);
+    assert_eq!(chain.count_reads(), counts + 1);
     assert_eq!(
         step,
         Step::Read {
-            leaves: fixture.leaves.len() as u64..fixture.leaves.len() as u64 + 31,
-            block: first + 30,
+            leaves: held..held + 2 * walk - 1,
+            block: ext.last_block,
         }
     );
     node.catch_up().await;
@@ -1259,7 +1257,7 @@ async fn an_append_re_encodes_the_newest_shard_alone_and_is_served_at_once() {
             assert_eq!(answer.leaf_count, added.end);
             let record = decode(&cells[0]).expect("decodes");
             assert_eq!(u64::from(record.leaf_index), newest);
-            assert_eq!(record.commitment_prefix, leaves[newest as usize][..16]);
+            assert_eq!(record.leaf_prefix, leaves[newest as usize][..16]);
             reads += 1;
         }
     }
@@ -1509,7 +1507,7 @@ async fn a_reorganisation_below_the_tip_rewinds_and_serves_the_new_chain() {
     let (_, cells) = reader.fetch(&node.http, &rewritten, after.leaf_count).await;
     for (&position, cell) in rewritten.iter().zip(&cells) {
         assert_eq!(
-            decode(cell).expect("decodes").commitment_prefix,
+            decode(cell).expect("decodes").leaf_prefix,
             leaves_b[position as usize][..16]
         );
     }
@@ -1869,7 +1867,12 @@ async fn failed_publishes_carry_nothing_from_the_view_they_were_to_replace() {
         assert!(leaves.start >= BLOCK_LEAVES);
         assert!(node
             .engine
-            .refresh(node.follower.store(), &[], leaves.start)
+            .refresh(
+                node.follower.store(),
+                &[],
+                node.follower.list(),
+                leaves.start
+            )
             .is_err());
     }
     node.catch_up().await;
@@ -1886,7 +1889,12 @@ async fn failed_publishes_carry_nothing_from_the_view_they_were_to_replace() {
     };
     assert!(node
         .engine
-        .refresh(node.follower.store(), &[], leaves.start)
+        .refresh(
+            node.follower.store(),
+            &[],
+            node.follower.list(),
+            leaves.start
+        )
         .is_err());
     assert!(node.sync().await.leaf_count < leaves.end);
     assert!(matches!(node.step().await, Step::Idle { .. }));
@@ -2291,7 +2299,7 @@ async fn set_2_an_append_re_encodes_the_newest_shard_alone_and_is_served_at_once
             assert_eq!(answer.leaf_count, added.end);
             let record = decode(&cells[0]).expect("decodes");
             assert_eq!(u64::from(record.leaf_index), newest);
-            assert_eq!(record.commitment_prefix, leaves[newest as usize][..16]);
+            assert_eq!(record.leaf_prefix, leaves[newest as usize][..16]);
             assert_eq!(Some(&cells[1]), fixture.leaves[5].cell.as_ref());
             reads += 1;
         }

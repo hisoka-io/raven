@@ -1,27 +1,16 @@
 //! Whether an endpoint can serve a node: the reads the follower makes, made once, read only.
 //!
 //! The follower needs the chain id it was given, a pool count read by block hash (EIP-1898) at
-//! the head and at the walk depth below it, and the pool's logs from the deployment block under
-//! the five-topic filter. An endpoint that fails any of these fails the follower's steps later,
+//! the head and at the walk depth below it, the logs of the pool and its keystore from the
+//! deployment block on, and those of one block by its hash. An endpoint that fails any of these fails the follower's steps later,
 //! so the check names which one before a node is started on it.
 
-use howl_indexer::{
-    TOPIC_CHECKPOINT_SAVED, TOPIC_GENESIS_SEEDED, TOPIC_LEAF_INSERTED, TOPIC_NEW_NOTE,
-    TOPIC_NEW_PRIVATE_MEMO,
-};
+use howl_indexer::{TOPIC_CHECKPOINT_SAVED, TOPIC_GENESIS_SEEDED};
 
 use crate::chain::{Chain, ChainError, RpcChain};
 
 /// Blocks from the deployment block the logs read asks for at most; halved while refused.
 pub const LOGS_WINDOW: u64 = 10_000;
-
-const TOPICS: [([u8; 32], &str); 5] = [
-    (TOPIC_CHECKPOINT_SAVED, "CheckpointSaved"),
-    (TOPIC_LEAF_INSERTED, "LeafInserted"),
-    (TOPIC_GENESIS_SEEDED, "GenesisSeeded"),
-    (TOPIC_NEW_NOTE, "NewNote"),
-    (TOPIC_NEW_PRIVATE_MEMO, "NewPrivateMemo"),
-];
 
 /// What the node would be started with.
 #[derive(Debug, Clone, Copy)]
@@ -30,7 +19,9 @@ pub struct Expect {
     pub chain_id: u64,
     /// The pool's address.
     pub pool: [u8; 20],
-    /// The block the pool was deployed in.
+    /// The keystore the pool was initialised with.
+    pub keystore: [u8; 20],
+    /// The block the first of the two was deployed in.
     pub deployment_block: u64,
     /// The walk depth the node runs with.
     pub walk_blocks: u64,
@@ -103,6 +94,20 @@ pub async fn check(chain: &RpcChain, expect: &Expect) -> Vec<Finding> {
         ),
         Err(e) => finding("state_at_walk_depth", false, e),
     });
+    let addresses = [expect.pool, expect.keystore];
+    let by_hash = match chain.header(head).await {
+        Ok(Some(header)) => chain.block_logs(&addresses, header.hash).await,
+        Ok(None) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    };
+    findings.push(match by_hash {
+        Ok(logs) => finding(
+            "logs_by_hash",
+            true,
+            format!("{} logs in block {head}", logs.len()),
+        ),
+        Err(e) => finding("logs_by_hash", false, e.to_string()),
+    });
     findings.extend(logs_from_deployment(chain, expect, head).await);
     findings
 }
@@ -117,9 +122,10 @@ async fn logs_from_deployment(chain: &RpcChain, expect: &Expect, head: u64) -> V
             format!("the deployment block {from} is past the head {head}"),
         )];
     }
+    let addresses = [expect.pool, expect.keystore];
     let mut to = head.min(from.saturating_add(LOGS_WINDOW - 1));
     let logs = loop {
-        match chain.logs(from, to).await {
+        match chain.logs(&addresses, from, to).await {
             Ok(logs) => break logs,
             Err(e) if to == from => {
                 return vec![finding("logs_from_deployment", false, e.to_string())]
@@ -127,54 +133,39 @@ async fn logs_from_deployment(chain: &RpcChain, expect: &Expect, head: u64) -> V
             Err(_) => to = from + (to - from) / 2,
         }
     };
-    let foreign = logs.iter().any(|logged| {
-        logged.log.address != expect.pool
-            || !logged
-                .log
-                .topics
-                .first()
-                .is_some_and(|topic| TOPICS.iter().any(|(known, _)| known == topic))
-    });
-    let present: Vec<&str> = TOPICS
+    let foreign = logs
         .iter()
-        .filter(|(topic, _)| {
-            logs.iter()
-                .any(|logged| logged.log.topics.first() == Some(topic))
+        .any(|logged| !addresses.contains(&logged.log.address));
+    let holds = |topic: [u8; 32]| {
+        logs.iter().any(|logged| {
+            logged.log.address == expect.pool && logged.log.topics.first() == Some(&topic)
         })
-        .map(|(_, name)| *name)
-        .collect();
+    };
+    let (genesis, root) = (holds(TOPIC_GENESIS_SEEDED), holds(TOPIC_CHECKPOINT_SAVED));
     vec![
         finding(
             "logs_from_deployment",
             true,
             format!("blocks {from}..={to}: {} logs", logs.len()),
         ),
-        if foreign {
-            finding(
-                "event_filter",
-                false,
-                "the answer holds logs of another address or topic",
-            )
-        } else if present.contains(&"GenesisSeeded")
-            && !present.contains(&"CheckpointSaved")
-            && !present.contains(&"LeafInserted")
-        {
-            // The pool saves a root over leaf 0 in the same transaction that seeds it.
-            finding(
-                "event_filter",
-                false,
-                "the answer holds the genesis leaf and no root saved over it",
-            )
-        } else {
-            finding(
-                "event_filter",
-                true,
-                if present.is_empty() {
-                    "no pool event in the window".to_owned()
-                } else {
-                    format!("present: {}", present.join(", "))
-                },
-            )
-        },
+        finding(
+            "address_filter",
+            !foreign,
+            if foreign {
+                "the answer holds logs of another address"
+            } else {
+                "the answer kept to the pool and its keystore"
+            },
+        ),
+        // The pool saves a root over leaf 0 in the transaction that seeds it.
+        finding(
+            "genesis",
+            genesis == root,
+            match (genesis, root) {
+                (true, true) => "the genesis leaf and the root over it",
+                (false, false) => "no genesis leaf in the window",
+                _ => "the genesis leaf without its root, or the root without the leaf",
+            },
+        ),
     ]
 }

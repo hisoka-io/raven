@@ -17,6 +17,7 @@
 
 #![deny(missing_docs)]
 
+pub mod list;
 pub mod tree;
 
 /// Version of this wire. Any change to a layout below is a new version.
@@ -170,6 +171,8 @@ pub enum Kind {
     Notes = 7,
     /// A refusal that names the state it was refused against.
     Stale = 8,
+    /// A page of the public log list.
+    Logs = 9,
 }
 
 impl TryFrom<u8> for Kind {
@@ -185,6 +188,7 @@ impl TryFrom<u8> for Kind {
             6 => Self::Session,
             7 => Self::Notes,
             8 => Self::Stale,
+            9 => Self::Logs,
             other => return Err(WireError::Kind(other)),
         })
     }
@@ -534,6 +538,8 @@ pub enum Body {
     /// [`Kind::Stale`]: the request named something past the node's state, which the
     /// header states.
     Stale,
+    /// [`Kind::Logs`].
+    Logs(list::LogPage),
 }
 
 impl Body {
@@ -549,6 +555,7 @@ impl Body {
             Self::Session(_) => Kind::Session,
             Self::Notes(_) => Kind::Notes,
             Self::Stale => Kind::Stale,
+            Self::Logs(_) => Kind::Logs,
         }
     }
 }
@@ -621,6 +628,7 @@ impl Answer {
                 }
             }
             Body::Stale => {}
+            Body::Logs(page) => page.write(&mut w),
         }
         w.0
     }
@@ -673,6 +681,7 @@ impl Answer {
                 Body::Notes(Notes { responses })
             }
             Kind::Stale => Body::Stale,
+            Kind::Logs => Body::Logs(list::LogPage::read(&mut r)?),
         };
         r.end()?;
         Ok(Self {

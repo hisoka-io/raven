@@ -7,10 +7,12 @@
 //! chain's. When they differ the chain reorganised below the tip: the table goes back to the
 //! newest recorded block the chain still has, and the step reads on from there.
 //!
-//! Within the walk depth of the head a step also reads the header of every block it covers, and so
-//! does a step that starts less than twice the walk depth below the head and ends within it. The
-//! headers must link to each other and to the table's last block, every log must name one of them,
-//! and the pool's leaf count is read at the final header's hash. A walked read that the batch or
+//! Within the walk depth of the head a step reads the header of every block it covers, and so does a
+//! step that starts less than twice the walk depth below the head and ends within it. The headers
+//! must link to each other and to the table's last block. The logs are then read block by block,
+//! each by its header's hash: an endpoint that has not indexed a block refuses it by hash, where a
+//! range read would answer that it holds no log, and a keystore's log has no count to miss it by.
+//! The pool's leaf count is read at the final header's hash. A walked read that the batch or
 //! the endpoint cuts to the walk depth or more below the head is read as a deep range instead, so
 //! the count is only ever read within the walk depth of the head. Leaves are applied only in order
 //! and only if the batch ends exactly at that count, so the leaves applied are all of the walked
@@ -37,18 +39,25 @@
 //! the source's byte limit, a timeout) is halved and read again in the same step, down to one
 //! block, and the range then stays at the size that answered for [`HOLD_READS`] reads. What one
 //! read holds is thus bounded by the source's answer limit, not by the range times the density.
+//!
+//! The same reads feed the public list ([`crate::list`]): every log of the pool, its keystore and
+//! the contracts the pool names. When a read names a new contract, that contract's logs are read
+//! from the first block on before anything of the read is applied. The table is durable and the list
+//! is not, so after a start the list is read again up to the table's last block, and its leaves must
+//! be the table's; until then the node follows nothing new and serves no list.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
+use std::sync::Arc;
 
 use howl_indexer::{
-    Checkpoint, IndexError, Indexer, IndexerConfig, RawLog, TOPIC_GENESIS_SEEDED, TOPIC_NEW_NOTE,
-    TOPIC_NEW_PRIVATE_MEMO, TREE_DEPTH,
+    inserts_leaf, Checkpoint, IndexError, Indexer, IndexerConfig, RawLog, TREE_DEPTH,
 };
 use howl_store::{Mark, NoteStore, StoreError, MAX_BATCH_ROWS};
 use howl_wire::tree::{block_node, Node, TreeError, TreeView, BLOCK_LEAVES};
 
 use crate::chain::{BlockLog, Chain, ChainError};
+use crate::list::LogList;
 
 /// Why a step failed. The table is left where it was; a later step retries.
 #[derive(Debug, thiserror::Error)]
@@ -116,6 +125,13 @@ pub enum Step {
     },
     /// The head moved while a range was read; nothing was applied.
     Moved,
+    /// The public list was read on after a start.
+    Listed {
+        /// The last block it now holds.
+        block: u64,
+        /// Whether that is the table's last block.
+        done: bool,
+    },
 }
 
 /// Steps the table's last block may be missing from the chain, with the blocks below it
@@ -144,7 +160,7 @@ struct Span {
     to: u64,
     /// Hash of each block whose hash the step established, ascending; `to`'s is the last.
     hashes: Vec<(u64, [u8; 32])>,
-    logs: Vec<RawLog>,
+    logs: Vec<BlockLog>,
     count: Option<u64>,
     /// Whether the read was cut short of its range to fit one batch.
     cut: bool,
@@ -157,12 +173,7 @@ fn fit(pool: [u8; 20], from: u64, to: u64, logs: &[BlockLog]) -> (u64, bool) {
     let mut per_block = BTreeMap::new();
     for logged in logs {
         let log = &logged.log;
-        if log.address == pool
-            && (from..=to).contains(&log.block_number)
-            && log.topics.first().is_some_and(|topic| {
-                [TOPIC_GENESIS_SEEDED, TOPIC_NEW_NOTE, TOPIC_NEW_PRIVATE_MEMO].contains(topic)
-            })
-        {
+        if log.address == pool && (from..=to).contains(&log.block_number) && inserts_leaf(log) {
             *per_block.entry(log.block_number).or_insert(0usize) += 1;
         }
     }
@@ -191,6 +202,9 @@ pub struct Follower<C> {
     indexer: Indexer,
     config: IndexerConfig,
     upper: Vec<Node>,
+    list: Arc<LogList>,
+    /// Blocks one read for the list alone asks for, halved when refused.
+    list_range: u64,
     max_range: u64,
     range: u64,
     walk_blocks: u64,
@@ -221,7 +235,8 @@ fn upper_of(store: &NoteStore, from: u64) -> Result<Vec<Node>, TreeError> {
 }
 
 impl<C: Chain> Follower<C> {
-    /// Follow `config`'s pool on `chain` into `store`, resuming where the table stopped.
+    /// Follow `config`'s pool and `keystore` on `chain` into `store`, resuming where the table
+    /// stopped. The configured deployment block is the earlier of the two contracts'.
     /// `max_range` bounds the blocks one read covers; `walk_blocks` is the walk depth (see
     /// [`WALK_BLOCKS`]), at least 1.
     ///
@@ -231,6 +246,7 @@ impl<C: Chain> Follower<C> {
         chain: C,
         store: NoteStore,
         config: IndexerConfig,
+        keystore: [u8; 20],
         max_range: u64,
         walk_blocks: u64,
     ) -> Result<Self, FollowError> {
@@ -243,6 +259,8 @@ impl<C: Chain> Follower<C> {
             indexer,
             config,
             upper,
+            list: Arc::new(LogList::new(config.pool, keystore, config.deployment_block)),
+            list_range: max_range,
             max_range,
             // The density of leaves is unknown until a read: start at one block and double.
             range: 1,
@@ -268,6 +286,12 @@ impl<C: Chain> Follower<C> {
         &self.upper
     }
 
+    /// The public list, up to the table's last block once it has been read back after a start.
+    #[must_use]
+    pub const fn list(&self) -> &Arc<LogList> {
+        &self.list
+    }
+
     /// The chain read.
     #[must_use]
     pub const fn chain(&self) -> &C {
@@ -287,6 +311,11 @@ impl<C: Chain> Follower<C> {
     pub async fn step(&mut self) -> Result<Step, FollowError> {
         if let Some(step) = self.reorganised().await? {
             return Ok(step);
+        }
+        if let Some(target) = self.store.resume_point().final_block {
+            if self.list.through() != Some(target) {
+                return self.relist(target).await;
+            }
         }
         let head = self.chain.head().await?;
         self.head_seen = Some(head);
@@ -320,8 +349,27 @@ impl<C: Chain> Follower<C> {
         let Some(&(_, hash)) = span.hashes.last() else {
             return Ok(Step::Moved);
         };
+        let mut listed = span.logs;
+        let earlier = self.read_named(&listed, span.to).await?;
+        if !earlier.is_empty() {
+            // Read after the span's own checks: still that chain, and on the blocks it knows.
+            let known: BTreeMap<u64, [u8; 32]> = span.hashes.iter().copied().collect();
+            let placed = earlier.iter().all(|logged| {
+                known
+                    .get(&logged.log.block_number)
+                    .is_none_or(|hash| *hash == logged.block_hash)
+            });
+            if !placed || self.chain.block_hash(span.to).await? != Some(hash) {
+                return Ok(Step::Moved);
+            }
+        }
         let held = self.store.leaf_count();
-        let batch = match self.indexer.ingest(span.to, &span.logs, span.count) {
+        let pool_logs: Vec<RawLog> = listed
+            .iter()
+            .filter(|logged| logged.log.address == self.config.pool)
+            .map(|logged| logged.log.clone())
+            .collect();
+        let batch = match self.indexer.ingest(span.to, &pool_logs, span.count) {
             Ok(batch) => batch,
             Err(e) => {
                 self.reset()?;
@@ -387,6 +435,8 @@ impl<C: Chain> Follower<C> {
             self.reset()?;
             return Err(e.into());
         }
+        listed.extend(earlier);
+        Arc::make_mut(&mut self.list).extend(span.to, &listed)?;
         // Grow only while a read holds less than half a batch, so a read rarely overshoots.
         let added = self.store.leaf_count() - held;
         let read = span.to - from + 1;
@@ -444,13 +494,13 @@ impl<C: Chain> Follower<C> {
             if self.chain.block_hash(to).await?.is_none() {
                 return Ok(Err(Step::Moved));
             }
-            match self.chain.logs(from, to).await {
+            match self.chain.logs(&self.list.addresses(), from, to).await {
                 Ok(logs) => break logs,
                 Err(e) => to = self.halve(from, to, e)?,
             }
         };
         let (to, cut) = fit(self.config.pool, from, to, &logs);
-        logs.retain(|logged| logged.log.block_number <= to);
+        logs.retain(|logged| (from..=to).contains(&logged.log.block_number));
         let Some(hash) = self.chain.block_hash(to).await? else {
             return Ok(Err(Step::Moved));
         };
@@ -469,46 +519,30 @@ impl<C: Chain> Follower<C> {
         Ok(Ok(Span {
             to,
             hashes: vec![(to, hash)],
-            logs: logs.into_iter().map(|logged| logged.log).collect(),
+            logs,
             count: None,
             cut,
         }))
     }
 
     /// Blocks `from..=to` near the head: every header read, linked to the next and to the
-    /// table's last block, every log on one of them, and the count at `to`'s. A range cut to the
-    /// walk depth below `head` or deeper is read by [`Self::read_deep`], which needs no state.
+    /// table's last block, the logs of each block by its header's hash, and the count at `to`'s. A
+    /// range cut to the walk depth below `head` or deeper is read by [`Self::read_deep`], which
+    /// needs no state.
     async fn read_walked(
         &mut self,
         from: u64,
         to: u64,
         head: u64,
     ) -> Result<Result<Span, Step>, FollowError> {
-        let mut to = to;
-        let mut logs = loop {
-            match self.chain.logs(from, to).await {
-                Ok(logs) => break logs,
-                Err(e) => to = self.halve(from, to, e)?,
-            }
-        };
-        let (to, cut) = fit(self.config.pool, from, to, &logs);
-        if head.saturating_sub(to) >= self.walk_blocks {
-            return self.read_deep(from, to).await;
-        }
-        logs.retain(|logged| logged.log.block_number <= to);
         let mut hashes = Vec::new();
         let mut parent = None;
-        let mut count = None;
         for number in (from..=to).rev() {
             let Some(header) = self.chain.header(number).await? else {
                 return Ok(Err(Step::Moved));
             };
             if parent.is_some_and(|parent| parent != header.hash) {
                 return Ok(Err(Step::Moved));
-            }
-            if parent.is_none() {
-                // Read at once: the endpoint's recent state moves on with the head.
-                count = self.count_at(header.hash, to, &logs).await?;
             }
             parent = Some(header.parent);
             hashes.push((number, header.hash));
@@ -520,28 +554,117 @@ impl<C: Chain> Follower<C> {
             }
             _ => true,
         };
-        let placed = logs.iter().all(|logged| {
-            logged
-                .log
-                .block_number
-                .checked_sub(from)
-                .and_then(|offset| usize::try_from(offset).ok())
-                .and_then(|offset| hashes.get(offset))
-                .is_some_and(|(_, hash)| *hash == logged.block_hash)
-        });
-        if !(continues && placed) {
+        if !continues {
             return Ok(Err(Step::Moved));
         }
-        if hashes.is_empty() {
-            return Ok(Err(Step::Moved));
+        let addresses = self.list.addresses();
+        let mut logs = Vec::new();
+        for &(number, hash) in &hashes {
+            let read = self.chain.block_logs(&addresses, hash).await?;
+            let placed = read
+                .iter()
+                .all(|logged| logged.log.block_number == number && logged.block_hash == hash);
+            if !placed {
+                return Ok(Err(Step::Moved));
+            }
+            logs.extend(read);
         }
+        let (to, cut) = fit(self.config.pool, from, to, &logs);
+        if head.saturating_sub(to) >= self.walk_blocks {
+            return self.read_deep(from, to).await;
+        }
+        logs.retain(|logged| logged.log.block_number <= to);
+        hashes.retain(|(number, _)| *number <= to);
+        let Some(&(_, hash)) = hashes.last() else {
+            return Ok(Err(Step::Moved));
+        };
+        let count = self.count_at(hash, to, &logs).await?;
         Ok(Ok(Span {
             to,
             hashes,
-            logs: logs.into_iter().map(|logged| logged.log).collect(),
+            logs,
             count,
             cut,
         }))
+    }
+
+    /// Every log of the contracts `logs` name for the first time, from the first block through
+    /// `to`.
+    async fn read_named(
+        &mut self,
+        logs: &[BlockLog],
+        to: u64,
+    ) -> Result<Vec<BlockLog>, FollowError> {
+        let named = self.list.newly_named(logs)?;
+        let mut out = Vec::new();
+        if named.is_empty() {
+            return Ok(out);
+        }
+        let mut from = self.list.first_block();
+        while from <= to {
+            let (last, read) = self.read_listed(&named, from, to).await?;
+            out.extend(read);
+            from = last.saturating_add(1);
+        }
+        Ok(out)
+    }
+
+    /// Logs of `addresses` from `from` on, as far towards `to` as one read the endpoint takes
+    /// reaches, and the last block read.
+    async fn read_listed(
+        &mut self,
+        addresses: &[[u8; 20]],
+        from: u64,
+        to: u64,
+    ) -> Result<(u64, Vec<BlockLog>), FollowError> {
+        loop {
+            let last = to.min(from.saturating_add(self.list_range - 1));
+            match self.chain.logs(addresses, from, last).await {
+                Ok(mut logs) => {
+                    logs.retain(|logged| (from..=last).contains(&logged.log.block_number));
+                    return Ok((last, logs));
+                }
+                Err(e) if last == from => return Err(e.into()),
+                Err(_) => self.list_range = (last - from).div_ceil(2),
+            }
+        }
+    }
+
+    /// Read the list on towards block `target`, the table's last, and check it there.
+    async fn relist(&mut self, target: u64) -> Result<Step, FollowError> {
+        if self.list.next_block() <= target {
+            let from = self.list.next_block();
+            let (block, mut logs) = self
+                .read_listed(&self.list.addresses(), from, target)
+                .await?;
+            logs.extend(self.read_named(&logs, block).await?);
+            if block < target {
+                Arc::make_mut(&mut self.list).extend(block, &logs)?;
+                return Ok(Step::Listed { block, done: false });
+            }
+            // The table's last block was the chain's before the logs were read, and is after.
+            if let Some(step) = self.reorganised().await? {
+                return Ok(step);
+            }
+            Arc::make_mut(&mut self.list).extend(block, &logs)?;
+        }
+        let table = (0..self.store.leaf_count().div_ceil(BLOCK_LEAVES))
+            .flat_map(|block| {
+                nodes(
+                    self.store
+                        .leaf_block(u32::try_from(block).unwrap_or(u32::MAX))
+                        .leaves,
+                )
+            })
+            .collect::<Vec<_>>();
+        if !table.iter().eq(self.list.leaves()) {
+            tracing::warn!("the chain's logs do not give the table's leaves; indexing again");
+            return self.back_to(None);
+        }
+        Ok(Step::Listed {
+            block: target,
+            done: true,
+        })
     }
 
     /// The pool's count at block `number`, whose hash is `hash`. A pool without code there has
@@ -690,6 +813,7 @@ impl<C: Chain> Follower<C> {
             None => self.checkpoint_at(0, 0, None)?,
         };
         self.store.rewind(&to)?;
+        Arc::make_mut(&mut self.list).rewind(to.final_block);
         self.recent
             .retain(|(number, _)| Some(*number) <= to.final_block);
         self.upper
