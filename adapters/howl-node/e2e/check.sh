@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Every exit check of the node and its client, one step at a time. Prints PASS or FAIL per step.
 #
-#   check.sh <step>...      steps: reader row list wallet giveup package live, or all (all but live)
+#   check.sh <step>...      steps: reader row list wallet giveup package showcase live, or all (all but live)
 #
-# DARKPOOL   a checkout of hisoka-io/darkpool at darkpool.rev, installed (reader, wallet, giveup, package)
-# LOCAL_RUN  the out dir of local-run.sh (list, wallet, giveup, package)
-# LIVE_NODE  the node to compare with the live pool (live), with LIVE_RPC, a keyless Sepolia endpoint
+# DARKPOOL   a checkout of hisoka-io/darkpool at darkpool.rev, installed (reader, wallet)
+# LOCAL_RUN  the out dir of local-run.sh (list, showcase)
+# WALLET     a built checkout of hisoka-io/darkpool that has the browser wallet client, with `npm ci` run in
+#            packages/wallet-runtime/browser-check (showcase)
+# LIVE_NODE  the node to compare with the live pool (live), with LIVE_RPC, an endpoint other than the node's:
+#            against its own, a log that endpoint drops goes unseen
 #
 # Builds what a step needs from this checkout, unless E2E_BUILT is set. Local ports from E2E_PORT (19020) up to its next twenty.
 set -uo pipefail
@@ -18,6 +21,7 @@ OUT="$(mktemp -d)"
 PIDS=()
 stop() { ((${#PIDS[@]} == 0)) || kill "${PIDS[@]}" 2>/dev/null; wait 2>/dev/null; PIDS=(); }
 trap 'stop; rm -rf "$OUT"' EXIT
+trap 'exit 1' INT TERM
 die() { echo "check.sh: $*" >&2; exit 2; }
 
 need_checkout() {
@@ -97,20 +101,26 @@ step_list() {
   node "$((PORT + 2))" && caught_up || return
   if compare; then echo "the planted fault went unseen"; return 1; fi
 }
-step_wallet() { need_checkout wallet; need_run wallet; build_node && build_client && vitest tests/wallet; }
-step_giveup() { need_checkout giveup; build_node && build_client && vitest tests/giving-up.test.ts; }
+step_wallet() { need_checkout wallet; build_node && build_client && vitest tests/wallet; }
+step_giveup() { build_node && build_client && vitest tests/giving-up.test.ts; }
 step_package() {
   build_node && build_client && cd "$HOWL/sdk" && pnpm run check-pack && scripts/browser-smoke.sh &&
     scripts/browser-smoke.sh --red-proof
 }
+step_showcase() {
+  [[ -d "${WALLET:-}" ]] || die "showcase needs WALLET"
+  export WALLET E2E_PORT="$PORT"
+  need_run showcase
+  build_node && build_client && "$E2E/showcase/run.sh" && "$E2E/showcase/run.sh" --red-proof
+}
 step_live() {
-  local node="${LIVE_NODE:?LIVE_NODE}" rpc="${LIVE_RPC:-https://ethereum-sepolia-rpc.publicnode.com}"
+  local node="${LIVE_NODE:?LIVE_NODE}" rpc="${LIVE_RPC:?LIVE_RPC}"
   curl -fsS "$node/howl/v1/ready" && command node "$E2E/compare-logs.mjs" --node "$node" --rpc "$rpc" --from 12327852 \
     --pool 0x17621323035148285F78638da2E28312f92D6250 --keystore 0xCE8F0E59111ee1D3439512f4f0f13E354999f2cb
 }
 
 (($#)) || die "name a step"
-[[ "$1" == all ]] && set -- reader row list wallet giveup package
+[[ "$1" == all ]] && set -- reader row list wallet giveup package showcase
 failed=0
 for step in "$@"; do
   declare -F "step_$step" >/dev/null || die "unknown step $step"

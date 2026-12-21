@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Compares a node's public list with eth_getLogs, and rows it answers privately with the same logs.
 //
-//   compare-logs.mjs --node <url> --rpc <url> --pool 0x.. --keystore 0x.. --from <block> [--rows 3|all]
+//   compare-logs.mjs --node <url> --rpc <an endpoint other than the node's> --pool 0x.. --keystore 0x.. --from <block> [--rows 3|all]
 //
 // Every log of the pool, its keystore and the contracts the pool names, from <block> to the block the
-// list ends at, must be in the list word for word, in order, and nothing else; the notes read
-// privately must complete their logs to the chain's; the leaf count must be the pool's. Prints PASS or
-// FAIL and exits 0 or 1.
+// list ends at, must be in the list word for word, in order, and nothing else; every hash the list gives
+// in place of sealed words must be of the chain's; the notes read privately must complete their logs to
+// the chain's; the leaf count must be the pool's. Prints PASS or FAIL and exits 0 or 1.
+import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
 
 const { values: args } = parseArgs({
@@ -72,13 +73,14 @@ let publicLogs;
 let filled;
 let wanted = [];
 let blockHash;
+let seals;
 let chain;
 const source = new RavenHistorySource({ url: args.node, wasm });
 const { block } = await source.read({
   minBlock: 0,
   async build(logs, toBlock) {
     if (chain === undefined) {
-      blockHash = logs.blockHash;
+      ({ blockHash, seals } = logs);
       const known = await chainLogs([pool, keystore], toBlock);
       const named = new Set();
       for (const { address, topics, data } of known) {
@@ -121,6 +123,13 @@ const open = (l) => {
   const words = l.address === pool ? (SEALED[l.topics[0]] ?? 0) : 0;
   return { ...l, data: l.data.slice(0, l.data.length - 64 * words) + "0".repeat(64 * words) };
 };
+const notes = chain.filter((l) => l.address === pool && SEALED[l.topics[0]]);
+expect(seals.length === notes.length, `the list gives ${seals.length} hashes for ${notes.length} notes`);
+for (const [i, { topics, data }] of notes.entries()) {
+  const words = Buffer.from(data.slice(-64 * SEALED[topics[0]]), "hex");
+  const seal = `0x${createHash("sha256").update(words).digest("hex").slice(0, 32)}`;
+  expect(seal === seals[i], `leaf ${Number(topics[1])}: the list's hash is not of the chain's words`);
+}
 const read = new Set(wanted);
 for (const [i, log] of chain.entries()) {
   const at = `block ${log.blockNumber} log ${log.index}`;
