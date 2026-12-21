@@ -13,9 +13,9 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use chain::{address, Run};
 use howl_indexer::{named_contract, sealed_words, RawLog, TOPIC_KEYSTORE_FAILOVER};
-use howl_node::chain::BlockLog;
+use howl_node::chain::{BlockLog, ChainError};
 use howl_node::engine::Engine;
-use howl_node::follow::{Follower, Step};
+use howl_node::follow::{FollowError, Follower, Step};
 use howl_node::http::{router, Served};
 use howl_node::list::LogList;
 use howl_node::NodeConfig;
@@ -448,6 +448,35 @@ async fn a_range_backend_behind_the_tip_loses_no_log_after_a_restart() {
         );
         assert_eq!(node.list().await, expected(&run, &logs), "lag {lag}");
         assert_eq!(node.engine.view().leaf_count, rows);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endpoint_that_refuses_most_calls_is_followed_and_read_back() {
+    let run = Run::live();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chain = fake(&run, run.head);
+    // First with nothing held, then with the table held and the list to read back. A step may
+    // make 20 calls, and the blocks near the head alone take over 128.
+    for start in ["fresh", "restarted"] {
+        let mut node = Node::open(dir.path(), &run, chain.clone());
+        let mut refused = 0;
+        for steps in 0.. {
+            assert!(steps < 100, "{start}: not at the head after {steps} steps");
+            chain.allow_calls(20);
+            match node.follower.step().await {
+                Ok(step) => {
+                    howl_node::publish(&node.follower, &node.engine, &step).expect("publish");
+                    if matches!(step, Step::Idle { .. }) {
+                        break;
+                    }
+                }
+                Err(FollowError::Chain(ChainError::Rpc { .. })) => refused += 1,
+                Err(e) => panic!("{start}: {e}"),
+            }
+        }
+        assert!(refused > 0, "{start}: no call was refused");
+        assert_eq!(node.list().await, expected(&run, &run.logs), "{start}");
     }
 }
 

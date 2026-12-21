@@ -39,6 +39,9 @@
 //! the source's byte limit, a timeout) is halved and read again in the same step, down to one
 //! block, and the range then stays at the size that answered for [`HOLD_READS`] reads. What one
 //! read holds is thus bounded by the source's answer limit, not by the range times the density.
+//! A walk takes two calls a block, and an endpoint that limits its callers may refuse one before
+//! the last: the blocks walked are kept by hash while steps fail on chain calls alone, so the next
+//! step walks on from the refused call.
 //!
 //! The same reads feed the public list ([`crate::list`]): every log of the pool, its keystore and
 //! the contracts the pool names. When a read names a new contract, that contract's logs are read
@@ -195,6 +198,17 @@ struct Missing {
     through: u64,
 }
 
+/// What walks read since the last step that did not fail on a chain call. A block's hash fixes its
+/// parent and its logs.
+#[derive(Debug, Default)]
+struct Walked {
+    parents: BTreeMap<[u8; 32], [u8; 32]>,
+    logs: BTreeMap<LogsOf, Vec<BlockLog>>,
+}
+
+/// A block's hash and the addresses its logs were asked for.
+type LogsOf = ([u8; 32], Vec<[u8; 20]>);
+
 /// The table, the indexer that feeds it, and the upper nodes of its full blocks.
 #[derive(Debug)]
 pub struct Follower<C> {
@@ -211,6 +225,7 @@ pub struct Follower<C> {
     max_range: u64,
     range: u64,
     walk_blocks: u64,
+    walked: Walked,
     /// A logs range the endpoint refused, and the reads since.
     refused_range: Option<(u64, u32)>,
     lagged: u32,
@@ -269,6 +284,7 @@ impl<C: Chain> Follower<C> {
             // The density of leaves is unknown until a read: start at one block and double.
             range: 1,
             walk_blocks: walk_blocks.max(1),
+            walked: Walked::default(),
             refused_range: None,
             lagged: 0,
             recent: VecDeque::new(),
@@ -313,6 +329,16 @@ impl<C: Chain> Follower<C> {
     /// # Errors
     /// [`FollowError`]; the table and the follower stay where they were.
     pub async fn step(&mut self) -> Result<Step, FollowError> {
+        let step = self.advance().await;
+        let held = self.walked.parents.len() as u64;
+        if !matches!(step, Err(FollowError::Chain(_))) || held > self.walk_blocks.saturating_mul(4)
+        {
+            self.walked = Walked::default();
+        }
+        step
+    }
+
+    async fn advance(&mut self) -> Result<Step, FollowError> {
         if let Some(step) = self.reorganised().await? {
             return Ok(step);
         }
@@ -542,23 +568,22 @@ impl<C: Chain> Follower<C> {
         to: u64,
         head: u64,
     ) -> Result<Result<Span, Step>, FollowError> {
+        let Some(last) = self.chain.header(to).await? else {
+            return Ok(Err(Step::Moved));
+        };
+        self.walked.parents.insert(last.hash, last.parent);
         let mut hashes = Vec::new();
-        let mut parent = None;
+        let mut hash = last.hash;
         for number in (from..=to).rev() {
-            let Some(header) = self.chain.header(number).await? else {
+            let Some(parent) = self.walk_header(number, hash).await? else {
                 return Ok(Err(Step::Moved));
             };
-            if parent.is_some_and(|parent| parent != header.hash) {
-                return Ok(Err(Step::Moved));
-            }
-            parent = Some(header.parent);
-            hashes.push((number, header.hash));
+            hashes.push((number, hash));
+            hash = parent;
         }
         hashes.reverse();
-        let continues = match (self.store.marks().last(), parent) {
-            (Some(mark), Some(parent)) if mark.block.checked_add(1) == Some(from) => {
-                mark.hash == parent
-            }
+        let continues = match self.store.marks().last() {
+            Some(mark) if mark.block.checked_add(1) == Some(from) => mark.hash == hash,
             _ => true,
         };
         if !continues {
@@ -567,13 +592,9 @@ impl<C: Chain> Follower<C> {
         let addresses = self.list.addresses();
         let mut logs = Vec::new();
         for &(number, hash) in &hashes {
-            let read = self.chain.block_logs(&addresses, hash).await?;
-            let placed = read
-                .iter()
-                .all(|logged| logged.log.block_number == number && logged.block_hash == hash);
-            if !placed {
+            let Some(read) = self.walk_logs(&addresses, number, hash).await? else {
                 return Ok(Err(Step::Moved));
-            }
+            };
             logs.extend(read);
         }
         let (to, cut) = fit(self.config.pool, from, to, &logs);
@@ -649,21 +670,56 @@ impl<C: Chain> Follower<C> {
         let mut out = Vec::new();
         let mut expected = hash;
         for number in (from..=to).rev() {
-            let header = self.chain.header(number).await?;
-            let Some(header) = header.filter(|header| header.hash == expected) else {
+            let Some(parent) = self.walk_header(number, expected).await? else {
                 return Ok(Err(Step::Moved));
             };
-            let read = self.chain.block_logs(addresses, header.hash).await?;
-            let placed = read.iter().all(|logged| {
-                logged.log.block_number == number && logged.block_hash == header.hash
-            });
-            if !placed {
+            let Some(read) = self.walk_logs(addresses, number, expected).await? else {
                 return Ok(Err(Step::Moved));
-            }
+            };
             out.extend(read);
-            expected = header.parent;
+            expected = parent;
         }
         Ok(Ok((to, out)))
+    }
+
+    /// The parent of block `number`, whose hash is `hash`; `None` when the chain has another there.
+    async fn walk_header(
+        &mut self,
+        number: u64,
+        hash: [u8; 32],
+    ) -> Result<Option<[u8; 32]>, ChainError> {
+        if let Some(parent) = self.walked.parents.get(&hash) {
+            return Ok(Some(*parent));
+        }
+        let header = self.chain.header(number).await?;
+        let Some(header) = header.filter(|header| header.hash == hash) else {
+            return Ok(None);
+        };
+        self.walked.parents.insert(hash, header.parent);
+        Ok(Some(header.parent))
+    }
+
+    /// Logs of `addresses` in block `number`, whose hash is `hash`; `None` when the answer places
+    /// one in another block.
+    async fn walk_logs(
+        &mut self,
+        addresses: &[[u8; 20]],
+        number: u64,
+        hash: [u8; 32],
+    ) -> Result<Option<Vec<BlockLog>>, ChainError> {
+        let key = (hash, addresses.to_vec());
+        if let Some(logs) = self.walked.logs.get(&key) {
+            return Ok(Some(logs.clone()));
+        }
+        let read = self.chain.block_logs(addresses, hash).await?;
+        let placed = read
+            .iter()
+            .all(|logged| logged.log.block_number == number && logged.block_hash == hash);
+        if !placed {
+            return Ok(None);
+        }
+        self.walked.logs.insert(key, read.clone());
+        Ok(Some(read))
     }
 
     /// Read the list on towards block `target`, the table's last, and check it there.

@@ -144,6 +144,8 @@ struct Inner {
     ranges_down: bool,
     /// Range reads asked for.
     range_reads: usize,
+    /// Calls answered before every other is refused, as by an endpoint that limits their rate.
+    calls_left: Option<usize>,
 }
 
 impl Inner {
@@ -183,7 +185,27 @@ impl FakeChain {
             range_lag: 0,
             ranges_down: false,
             range_reads: 0,
+            calls_left: None,
         })))
+    }
+
+    /// Answer `calls` more calls and refuse the ones after, until the next `allow_calls`.
+    pub fn allow_calls(&self, calls: usize) {
+        self.0.lock().expect("lock").calls_left = Some(calls);
+    }
+
+    fn spend(&self, method: &'static str) -> Result<(), ChainError> {
+        match &mut self.0.lock().expect("lock").calls_left {
+            Some(0) => Err(ChainError::Rpc {
+                method,
+                message: "rate limit exceeded".to_owned(),
+            }),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     /// Refuse a logs read holding more than `logs` logs.
@@ -375,6 +397,7 @@ impl FakeChain {
 
 impl Chain for FakeChain {
     async fn head(&self) -> Result<u64, ChainError> {
+        self.spend("eth_blockNumber")?;
         let pending = self.0.lock().expect("lock").on_head.take();
         if let Some((from, logs, head)) = pending {
             self.fork(from, logs);
@@ -384,6 +407,7 @@ impl Chain for FakeChain {
     }
 
     async fn header(&self, number: u64) -> Result<Option<Header>, ChainError> {
+        self.spend("eth_getBlockByNumber")?;
         let armed = {
             let mut inner = self.0.lock().expect("lock");
             match inner.on_header.take() {
@@ -427,6 +451,7 @@ impl Chain for FakeChain {
         addresses: &[[u8; 20]],
         block: [u8; 32],
     ) -> Result<Vec<BlockLog>, ChainError> {
+        self.spend("eth_getLogs")?;
         let number = {
             let inner = self.0.lock().expect("lock");
             (0..=inner.head).find(|n| Self::answered(&inner, *n) == block)
@@ -446,6 +471,7 @@ impl Chain for FakeChain {
         from: u64,
         to: u64,
     ) -> Result<Vec<BlockLog>, ChainError> {
+        self.spend("eth_getLogs")?;
         let indexed = {
             let mut inner = self.0.lock().expect("lock");
             inner.range_reads += 1;
@@ -458,6 +484,7 @@ impl Chain for FakeChain {
     }
 
     async fn leaf_count(&self, block: [u8; 32]) -> Result<Option<u64>, ChainError> {
+        self.spend("eth_call")?;
         let mut inner = self.0.lock().expect("lock");
         // A block this chain no longer has is unknown to it, as to an endpoint that keeps
         // no other fork.
