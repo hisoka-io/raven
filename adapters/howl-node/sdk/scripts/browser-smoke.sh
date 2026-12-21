@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# The Howl client in headless Chromium (browser-smoke/run.ts): a webpack page on the -bundler wasm
-# and a Manifest V3 extension's service worker on the -web wasm, each under
-# script-src 'self' 'wasm-unsafe-eval', cross-origin to a node following a local anvil chain.
+# The Howl client in headless Chromium (browser-smoke/run.ts): an isolated webpack page and a
+# Manifest V3 extension's service worker, each under script-src 'self' 'wasm-unsafe-eval',
+# cross-origin to a node following a local anvil chain.
 #
-#   scripts/browser-smoke.sh              the smoke; both must give the Node build's result
+#   scripts/browser-smoke.sh              the smoke; every reader must give the chain's own logs
 #   scripts/browser-smoke.sh --red-proof  each planted fault must fail it, for its own reason
 #
 # Needs HOWL_NODE_BIN (a built howl-node), anvil and pnpm on PATH, and the three wasm packages
@@ -35,11 +35,14 @@ fi
 
 # plant, then what its failure must say
 proofs=(
-    "csp|SMOKE FAIL page:.*(Content Security Policy|wasm-unsafe-eval|WebAssembly)"
+    "csp|SMOKE FAIL bundled:.*(Content Security Policy|wasm-unsafe-eval|WebAssembly)"
     "csp|SMOKE FAIL worker:.*(Content Security Policy|wasm-unsafe-eval|WebAssembly)"
-    "cors|SMOKE FAIL page:.*(Network|fetch)"
-    "cors|SMOKE FAIL worker:.*(Network|fetch)"
+    "cors|SMOKE FAIL bundled:.*could not be reached"
+    "cors|SMOKE FAIL passed:.*could not be reached"
+    "cors|SMOKE FAIL worker:.*could not be reached"
     "nodewasm|SMOKE FAIL setup: webpack"
+    "coep|SMOKE FAIL passed:.*not isolated"
+    "ownfetch|SMOKE FAIL passed:.*could not be reached"
 )
 failed=0
 declare -A out

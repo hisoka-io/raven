@@ -1,7 +1,7 @@
 {
   "name": "howl-client-browser-smoke",
   "private": true,
-  "description": "The Howl client in headless Chromium: a page bundled with the -bundler wasm and a Manifest V3 extension whose service worker runs the -web wasm, both against a local chain and node.",
+  "description": "The Howl client in headless Chromium: an isolated page with the -bundler and the -web wasm, and a Manifest V3 extension's service worker with the -web wasm, against a local chain and node.",
   "type": "module",
   "scripts": {
     "smoke": "tsx run.ts"

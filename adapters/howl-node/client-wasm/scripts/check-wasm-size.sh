@@ -10,8 +10,8 @@
 set -euo pipefail
 
 CRATE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# 168,279 B (node) and 168,315 B (bundler) at alpha.0; the rest is headroom for the next features.
-MAX_GZIP_BYTES=256000
+# 105,523 B (node) to 106,285 B (web) at alpha.2; the rest is headroom.
+MAX_GZIP_BYTES=128000
 
 if [[ "${1:-}" != "--no-build" ]]; then
     exec "${CRATE_DIR}/scripts/wasm-build.sh"

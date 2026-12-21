@@ -3,14 +3,14 @@
 
 [package]
 name = "howl-client-wasm"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2021"
 rust-version = "1.89"
 authors = ["The Raven Authors"]
 license = "Apache-2.0"
 repository = "https://github.com/hisoka-io/raven"
 publish = false
-description = "WebAssembly client for a Howl node: answer decoding, private cell reads under a fresh session key, and Merkle paths at a chosen leaf count."
+description = "WebAssembly client for the private reads of a Howl node: rows of its table under a key drawn on the device."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -45,7 +45,6 @@ wasm-bindgen = "0.2"
 howl-indexer = { path = "../../howl/indexer" }
 howl-node = { path = "../node" }
 howl-poseidon2 = { path = "../../howl/poseidon2" }
-howl-prefix-feed = { path = "../../howl/prefix-feed" }
 raven-inspire-session = { path = "../../../crates/inspire-session" }
 ark-bn254 = "0.5"
 ark-ff = "0.5"

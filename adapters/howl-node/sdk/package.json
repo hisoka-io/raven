@@ -1,7 +1,7 @@
 {
   "name": "@hisoka-io/raven-howl-client",
-  "version": "0.1.0-alpha.1",
-  "description": "Howl discovery over a Raven node: the public tag-prefix feed scanned on the device, private cell reads by PIR, and Merkle paths at a chosen leaf count.",
+  "version": "0.1.0-alpha.2",
+  "description": "A Howl wallet's history from a Raven node: the pool's public logs, and the rows of its own notes read privately.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/hisoka-io/raven.git",
@@ -39,9 +39,9 @@
     "check-pack": "node scripts/check-pack.mjs"
   },
   "peerDependencies": {
-    "@hisoka-io/howl-client-wasm": "0.1.0-alpha.1",
-    "@hisoka-io/howl-client-wasm-bundler": "0.1.0-alpha.1",
-    "@hisoka-io/howl-client-wasm-web": "0.1.0-alpha.1"
+    "@hisoka-io/howl-client-wasm": "0.1.0-alpha.2",
+    "@hisoka-io/howl-client-wasm-bundler": "0.1.0-alpha.2",
+    "@hisoka-io/howl-client-wasm-web": "0.1.0-alpha.2"
   },
   "peerDependenciesMeta": {
     "@hisoka-io/howl-client-wasm": {

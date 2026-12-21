@@ -1,6 +1,5 @@
-//! The client against a node driven in-process: private reads by handle and inline, slot
-//! order, key identity, sizes, refusals, paths at chosen counts, and the answer files the
-//! package's offline tests read.
+//! The client against a node driven in-process: private reads by handle and inline, slot order,
+//! key identity, sizes, refusals, and the answers the package's offline tests read.
 
 #![allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
@@ -8,31 +7,80 @@
 mod chain;
 #[path = "../../node/tests/support/mod.rs"]
 mod support;
-#[path = "../../../howl/indexer/tests/support/wallet.rs"]
-mod wallet;
 
-use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use chain::Fixture;
-use howl_client_wasm::{
-    decode_answer_rust, fold_path_rust, merkle_path_rust, tree_root_rust, HowlBatch, HowlClient,
-};
-use howl_indexer::{RawLog, TOPIC_CHECKPOINT_SAVED, TOPIC_LEAF_INSERTED};
+use chain::Run;
+use howl_client_wasm::{HowlBatch, HowlClient};
+use howl_indexer::{sealed_words, RawLog, TOPIC_NEW_PRIVATE_MEMO};
 use howl_node::engine::Engine;
 use howl_node::follow::{Follower, Step};
 use howl_node::http::{router, Served};
 use howl_node::NodeConfig;
-use howl_prefix_feed::{PrefixIndex, Segment};
-use howl_wire::tree::BLOCK_LEAVES;
 use howl_wire::{Answer, Body, Notes, LADDER};
 use raven_inspire::{PackingKeySource, SeededQueryBatch};
 use raven_inspire_session::SessionStoreLimits;
-use sha2::{Digest, Sha256};
-use support::{extend, fixture_tree, scalar, FakeChain, Http, LeanTree};
+use support::{extend, scalar, FakeChain, Http, LeanTree};
+
+/// The wallet's recorded history and `blocks` blocks of ten notes after it.
+struct Notebook {
+    run: Run,
+    logs: Vec<RawLog>,
+    head: u64,
+    /// The cell each leaf is served in.
+    cells: Vec<Vec<u8>>,
+}
+
+/// The cell of a leaf, written from its log alone.
+fn cell_of(index: usize, log: &RawLog) -> Vec<u8> {
+    let sealed = sealed_words(log);
+    let mut cell = vec![0u8; 256];
+    if sealed > 0 {
+        cell[0] = 2;
+        cell[1] = u8::from(log.topics[0] == TOPIC_NEW_PRIVATE_MEMO);
+        cell[2..6].copy_from_slice(&u32::try_from(index).expect("u32").to_be_bytes());
+        cell[6..22].copy_from_slice(&log.topics[2][..16]);
+        let words = &log.data[log.data.len() - 32 * sealed..];
+        cell[22..22 + words.len()].copy_from_slice(words);
+    }
+    cell
+}
+
+impl Notebook {
+    fn new(blocks: u64) -> Self {
+        let run = Run::recorded();
+        let mut logs = run.logs.clone();
+        let mut tree = LeanTree::default();
+        for log in logs.iter().filter(|log| howl_indexer::inserts_leaf(log)) {
+            let leaf = log.topics.get(2).copied();
+            tree.insert(scalar(
+                &leaf.unwrap_or_else(|| log.data[..32].try_into().expect("32")),
+            ));
+        }
+        let more = extend(run.config.pool, &mut tree, run.head + 1, blocks, 10, 0x0c11);
+        logs.extend(more.logs);
+        let cells = logs
+            .iter()
+            .filter(|log| howl_indexer::inserts_leaf(log))
+            .enumerate()
+            .map(|(index, log)| cell_of(index, log))
+            .collect();
+        Self {
+            run,
+            logs,
+            head: more.last_block,
+            cells,
+        }
+    }
+
+    fn first_block(&self) -> u64 {
+        self.run.doc["keystore_block"].as_u64().expect("block")
+    }
+}
 
 struct TestNode {
     follower: Follower<FakeChain>,
@@ -41,16 +89,13 @@ struct TestNode {
 }
 
 impl TestNode {
-    fn start(dir: &std::path::Path, fixture: &Fixture, chain: FakeChain) -> Self {
-        Self::start_set(dir, fixture, chain, howl_wire::PARAM_SET_D2048_CELL256)
-    }
-
-    fn start_set(dir: &std::path::Path, fixture: &Fixture, chain: FakeChain, set: u16) -> Self {
+    async fn start(dir: &std::path::Path, notebook: &Notebook, set: u16) -> Self {
         let config = NodeConfig {
             data_dir: dir.to_path_buf(),
-            chain_id: fixture.chain_id,
-            pool: fixture.pool,
-            deployment_block: fixture.first_block,
+            chain_id: notebook.run.config.chain_id,
+            pool: notebook.run.config.pool,
+            keystore: chain::address(notebook.run.doc["keystore"].as_str().expect("keystore")),
+            deployment_block: notebook.first_block(),
             max_range: 40,
             sessions: SessionStoreLimits {
                 max_sessions: 64,
@@ -59,13 +104,21 @@ impl TestNode {
             param_set: set,
             seed: Some([7; 32]),
         };
+        let chain = FakeChain::new(
+            notebook.run.config.pool,
+            notebook.first_block(),
+            notebook.logs.clone(),
+            notebook.head,
+        );
         let (follower, engine) = howl_node::open(&config, chain).expect("open");
         let http = Http(router(Served::new(Arc::clone(&engine), 4)));
-        Self {
+        let mut node = Self {
             follower,
             engine,
             http,
-        }
+        };
+        node.catch_up().await;
+        node
     }
 
     async fn catch_up(&mut self) {
@@ -86,21 +139,16 @@ impl TestNode {
     }
 }
 
-async fn fixture_node(dir: &std::path::Path) -> (Fixture, TestNode) {
-    fixture_node_set(dir, howl_wire::PARAM_SET_D2048_CELL256).await
+/// A node over 160 leaves on set 1, and what it follows.
+async fn small_node(dir: &std::path::Path) -> (Notebook, TestNode) {
+    small_node_set(dir, howl_wire::PARAM_SET_D2048_CELL256).await
 }
 
-async fn fixture_node_set(dir: &std::path::Path, set: u16) -> (Fixture, TestNode) {
-    let fixture = Fixture::load();
-    let chain = FakeChain::new(
-        fixture.pool,
-        fixture.first_block,
-        fixture.logs.clone(),
-        fixture.head,
-    );
-    let mut node = TestNode::start_set(dir, &fixture, chain, set);
-    node.catch_up().await;
-    (fixture, node)
+async fn small_node_set(dir: &std::path::Path, set: u16) -> (Notebook, TestNode) {
+    let notebook = Notebook::new(14);
+    assert_eq!(notebook.cells.len(), 160);
+    let node = TestNode::start(dir, &notebook, set).await;
+    (notebook, node)
 }
 
 async fn client(node: &TestNode) -> HowlClient {
@@ -141,96 +189,47 @@ async fn read(
             .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let opened = client.open_notes_rust(&batch, &body).expect("open");
-        cells.extend(opened.cells_rust().chunks(256).map(<[u8]>::to_vec));
+        cells.extend(opened.chunks(256).map(<[u8]>::to_vec));
     }
     cells
 }
 
-/// Each fixture wallet's positions, found the way a wallet finds them: its tags from its
-/// view key, matched against the served feed.
-fn wallet_positions(fixture: &Fixture, feed: &Answer) -> Vec<Vec<u32>> {
-    let Body::Prefixes(segment) = &feed.body else {
-        panic!("feed");
-    };
-    let mut index = PrefixIndex::new();
-    index
-        .absorb(&Segment {
-            base: segment.base,
-            next: segment.next,
-            rows: &segment.rows,
-        })
-        .expect("absorb");
-    fixture
-        .wallets
-        .iter()
-        .map(|w| {
-            let tags = wallet::candidate_tags(
-                &w.sk_view,
-                w.self_keys.len() as u64,
-                w.incoming_keys.len() as u64,
-            );
-            let found: BTreeSet<u32> = index
-                .matches(&tags, 0)
-                .iter()
-                .map(|m| u32::try_from(m.position).expect("u32"))
-                .collect();
-            found.into_iter().collect()
-        })
-        .collect()
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn wallets_read_their_cells_by_handle_and_inline() {
-    wallets_read_their_cells(howl_wire::PARAM_SET_D2048_CELL256).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn set_2_wallets_read_their_cells_by_handle_and_inline() {
-    wallets_read_their_cells(howl_wire::PARAM_SET_D2048_CELL256_P16).await;
-}
-
-async fn wallets_read_their_cells(set: u16) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (fixture, node) = fixture_node_set(dir.path(), set).await;
-    let feed = Answer::decode(&node.raw("/howl/v1/prefixes?since=0").await).expect("feed");
-    let n = feed.leaf_count;
-    let positions = wallet_positions(&fixture, &feed);
-    let mut total = 0;
-    for (wallet, owned) in fixture.wallets.iter().zip(&positions) {
-        let mut expected = wallet.owned_leaves.clone();
-        expected.sort_unstable();
-        assert_eq!(
-            *owned, expected,
-            "{}: feed scan finds its notes",
-            wallet.label
-        );
-        let want: Vec<Vec<u8>> = owned
-            .iter()
-            .map(|p| {
-                fixture.leaves[*p as usize]
-                    .cell
-                    .clone()
-                    .expect("a note leaf has a cell")
-            })
-            .collect();
-
+async fn every_recorded_row_opens_by_handle_and_inline() {
+    for set in [
+        howl_wire::PARAM_SET_D2048_CELL256,
+        howl_wire::PARAM_SET_D2048_CELL256_P16,
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (notebook, node) = small_node_set(dir.path(), set).await;
+        let notes = notebook.run.doc["notes"].as_array().expect("notes");
+        let positions: Vec<u32> = (1..=u32::try_from(notes.len()).expect("u32")).collect();
         let mut by_handle = client(&node).await;
-        assert_eq!(
-            by_handle.param_set(),
-            set,
-            "the client reads under the node's set"
-        );
+        assert_eq!(by_handle.param_set(), set, "the set the node names");
         register(&node, &mut by_handle).await;
-        assert!(by_handle.has_session());
-        assert_eq!(
-            read(&node, Some(&by_handle), owned, n).await,
-            want,
-            "by handle"
-        );
-        assert_eq!(read(&node, None, owned, n).await, want, "inline");
-        total += owned.len();
+        assert!(by_handle.holds_session());
+        for reader in [Some(&by_handle), None] {
+            let cells = read(&node, reader, &positions, 160).await;
+            for (note, cell) in notes.iter().zip(&cells) {
+                let sealed: Vec<u8> = note["sealed"]
+                    .as_array()
+                    .expect("sealed")
+                    .iter()
+                    .flat_map(|w| chain::word(w.as_str().expect("word")))
+                    .collect();
+                assert_eq!(
+                    cell[22..22 + sealed.len()],
+                    sealed,
+                    "{}",
+                    note["leaf_index"]
+                );
+                assert_eq!(
+                    cell[6..22],
+                    chain::word(note["leaf"].as_str().expect("leaf"))[..16]
+                );
+            }
+        }
     }
-    assert!(total >= 30, "the fixture's wallets own {total} notes");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -245,8 +244,8 @@ async fn set_2_every_ladder_step_reads_every_slot_count() {
 
 async fn every_ladder_step(set: u16) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (fixture, node) = fixture_node_set(dir.path(), set).await;
-    let n = fixture.leaf_count;
+    let (notebook, node) = small_node_set(dir.path(), set).await;
+    let n = 160;
     let mut reader = client(&node).await;
     register(&node, &mut reader).await;
     for real in 1..=16u32 {
@@ -256,11 +255,7 @@ async fn every_ladder_step(set: u16) {
             .collect();
         let cells = read(&node, Some(&reader), &positions, n).await;
         for (p, cell) in positions.iter().zip(&cells) {
-            assert_eq!(
-                Some(cell),
-                fixture.leaves[*p as usize].cell.as_ref(),
-                "{real}: {p}"
-            );
+            assert_eq!(*cell, notebook.cells[*p as usize], "{real}: {p}");
         }
     }
 }
@@ -272,7 +267,7 @@ fn batch_of(body: &[u8]) -> SeededQueryBatch {
 #[tokio::test(flavor = "multi_thread")]
 async fn real_positions_sit_in_random_slots_among_pads() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (_fixture, node) = fixture_node(dir.path()).await;
+    let (_, node) = small_node(dir.path()).await;
     let mut reader = client(&node).await;
     register(&node, &mut reader).await;
     let trials = 480;
@@ -280,8 +275,8 @@ async fn real_positions_sit_in_random_slots_among_pads() {
     let mut shards = HashMap::new();
     for _ in 0..trials {
         let batch = reader.build_batch_rust(&[42], 5_000).expect("batch");
-        assert_eq!(batch.slot_order().len(), 1);
-        hits[batch.slot_order()[0]] += 1;
+        assert_eq!(batch.real_slots().len(), 1);
+        hits[batch.real_slots()[0] as usize] += 1;
         let decoded = batch_of(batch.body_rust());
         assert_eq!(decoded.queries().len(), 1);
         let batch = reader
@@ -304,7 +299,7 @@ async fn real_positions_sit_in_random_slots_among_pads() {
         let batch = reader
             .build_batch_rust(&[7, 8, 9, 10, 11, 12, 13, 14, 15], 160)
             .expect("batch");
-        slots[batch.slot_order()[0]] += 1;
+        slots[batch.real_slots()[0] as usize] += 1;
     }
     let expected = trials / 16;
     for (slot, count) in slots.iter().enumerate() {
@@ -325,7 +320,7 @@ fn inline_key(body: &[u8]) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread")]
 async fn one_client_holds_one_secret_and_one_key() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (_fixture, node) = fixture_node(dir.path()).await;
+    let (_, node) = small_node(dir.path()).await;
     let mut a = client(&node).await;
     let b = client(&node).await;
     let key = a.session_body_rust().to_vec();
@@ -366,7 +361,7 @@ async fn one_client_holds_one_secret_and_one_key() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_sent_again_asks_for_the_same_rows_in_the_same_slots() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (fixture, node) = fixture_node(dir.path()).await;
+    let (notebook, node) = small_node(dir.path()).await;
     let mut first = client(&node).await;
     register(&node, &mut first).await;
     let positions = [9u32, 120, 33];
@@ -397,8 +392,8 @@ async fn a_batch_sent_again_asks_for_the_same_rows_in_the_same_slots() {
         .await;
     assert_eq!(status, StatusCode::OK);
     let cells = second.open_notes_rust(&again, &body).expect("open");
-    for (p, cell) in positions.iter().zip(cells.cells_rust().chunks(256)) {
-        assert_eq!(Some(cell.to_vec()), fixture.leaves[*p as usize].cell, "{p}");
+    for (p, cell) in positions.iter().zip(cells.chunks(256)) {
+        assert_eq!(cell, notebook.cells[*p as usize], "{p}");
     }
     // control: a fresh build draws its own pads and order
     let differs = (0..32).any(|_| {
@@ -429,7 +424,7 @@ async fn a_batch_sent_again_asks_for_the_same_rows_in_the_same_slots() {
 #[tokio::test(flavor = "multi_thread")]
 async fn sizes_on_the_wire() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (_fixture, node) = fixture_node(dir.path()).await;
+    let (_, node) = small_node(dir.path()).await;
     let mut reader = client(&node).await;
     assert_eq!(reader.session_body_rust().len(), 46_256);
     register(&node, &mut reader).await;
@@ -472,7 +467,7 @@ async fn sizes_on_the_wire() {
 #[tokio::test(flavor = "multi_thread")]
 async fn refusals() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (_fixture, node) = fixture_node(dir.path()).await;
+    let (_, node) = small_node(dir.path()).await;
     let reader = client(&node).await;
     assert!(reader.build_batch_rust(&[], 160).is_err(), "empty");
     assert!(
@@ -574,219 +569,48 @@ async fn refusals() {
         capped.build_batch_rust(&[1; 5], 160).is_err(),
         "pads past the node's cap"
     );
-    assert!(HowlClient::from_params(&node.raw("/howl/v1/sync?since=0&upper=0").await).is_err());
-
-    // A plain answer whose parts disagree with its header is refused.
-    let block = Answer::decode(&node.raw("/howl/v1/block/0").await).expect("block");
-    assert!(decode_answer_rust(&block.encode()).is_ok(), "control");
-    let shrunk = Answer {
-        leaf_count: 100,
-        ..block
-    };
-    assert!(
-        decode_answer_rust(&shrunk.encode()).is_err(),
-        "block vs count"
-    );
-    let feed = Answer::decode(&node.raw("/howl/v1/prefixes?since=0").await).expect("feed");
-    let short = Answer {
-        leaf_count: 10,
-        ..feed
-    };
-    assert!(
-        decode_answer_rust(&short.encode()).is_err(),
-        "feed vs count"
-    );
-    // A sync carries the newest block from the leaf after those the client holds: a tail
-    // decodes, more leaves than the tree holds does not.
-    let tail = decode_answer_rust(&node.raw("/howl/v1/sync?since=160&upper=0&held=150").await)
-        .expect("a tail of the newest block");
-    let Body::Sync { newest, .. } = &tail.body else {
-        panic!("sync");
-    };
-    assert_eq!(newest.leaves.len(), 10 * 32);
-    let mut over = tail.clone();
-    let Body::Sync { newest, .. } = &mut over.body else {
-        panic!("sync");
-    };
-    newest.leaves.extend_from_slice(&[0u8; 32 * 151]);
-    assert!(
-        decode_answer_rust(&over.encode()).is_err(),
-        "newest block vs count"
-    );
+    let (_, not_params) = node
+        .http
+        .post(
+            "/howl/v1/session",
+            client(&node).await.session_body_rust().to_vec(),
+        )
+        .await;
+    assert!(HowlClient::from_params(&not_params).is_err(), "route");
 }
 
-/// Every root the pool saved in `logs`, by the count it covers: `LeafInserted(i)` covers
-/// `i + 1` leaves, `CheckpointSaved` names its count.
-fn chain_roots(pool: [u8; 20], logs: &[RawLog]) -> HashMap<u64, [u8; 32]> {
-    let count = |word: &[u8]| u64::from_be_bytes(word[24..32].try_into().expect("8"));
-    logs.iter()
-        .filter(|log| log.address == pool)
-        .filter_map(|log| match log.topics.first() {
-            Some(&TOPIC_LEAF_INSERTED) => Some((
-                count(&log.topics[1]) + 1,
-                log.data[32..64].try_into().expect("32"),
-            )),
-            Some(&TOPIC_CHECKPOINT_SAVED) => Some((count(&log.data), log.topics[1])),
-            _ => None,
-        })
-        .collect()
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn paths_from_the_routes_fold_to_the_chain_root_at_chosen_counts() {
-    let fixture = Fixture::load();
-    let (mut tree, mut leaves) = fixture_tree(&fixture);
-    let ext = extend(fixture.pool, &mut tree, fixture.head + 1, 300, 17, 0x0c11);
-    let mut logs = fixture.logs.clone();
-    logs.extend(ext.logs);
-    leaves.extend(ext.leaves);
-    // Roots at block ends are the pool's; every other count's is the reference tree's, which
-    // agrees with each one the pool saved.
-    let mut reference = LeanTree::default();
-    let roots: HashMap<u64, [u8; 32]> = (1u64..)
-        .zip(&leaves)
-        .map(|(n, leaf)| (n, reference.insert(scalar(leaf))))
-        .collect();
-    for (n, saved) in chain_roots(fixture.pool, &logs) {
-        assert_eq!(roots[&n], saved, "the pool's root at {n}");
-    }
-    let total = leaves.len() as u64;
-    assert!(total > 5 * BLOCK_LEAVES);
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let chain = FakeChain::new(fixture.pool, fixture.first_block, logs, ext.last_block);
-    let mut node = TestNode::start(dir.path(), &fixture, chain);
-    node.catch_up().await;
-
-    let upper_answer =
-        decode_answer_rust(&node.raw("/howl/v1/upper?since=0").await).expect("upper");
-    let Body::Upper(upper) = upper_answer.body else {
-        panic!("upper");
-    };
-    let mut blocks = HashMap::new();
-    for b in 0..=(total - 1) / BLOCK_LEAVES {
-        let answer =
-            decode_answer_rust(&node.raw(&format!("/howl/v1/block/{b}")).await).expect("block");
-        let Body::Block(block) = answer.body else {
-            panic!("block");
-        };
-        blocks.insert(b, block.leaves);
-    }
-    let mut folds = 0;
-    let indices = [
-        1,
-        2,
-        159,
-        1_023,
-        1_024,
-        1_025,
-        2_047,
-        2_048,
-        3_000,
-        total - 1,
-    ];
-    for index in indices {
-        for n in [
-            index + 1,
-            index + 2,
-            (index / BLOCK_LEAVES + 1) * BLOCK_LEAVES,
-            index + 777,
-            total,
-        ] {
-            if n > total {
-                continue;
-            }
-            let tail = &blocks[&((n - 1) / BLOCK_LEAVES)];
-            let path = merkle_path_rust(
-                index as f64,
-                n as f64,
-                &upper.nodes,
-                tail,
-                &blocks[&(index / BLOCK_LEAVES)],
-            )
-            .expect("path");
-            let (siblings, root) = path.split_at(32 * 32);
-            assert_eq!(root, roots[&n], "root at {n}");
-            let leaf = leaves[index as usize];
-            let folded = fold_path_rust(&leaf, index as f64, siblings).expect("fold");
-            assert_eq!(folded, roots[&n], "leaf {index} at {n}");
-            assert_eq!(
-                tree_root_rust(n as f64, &upper.nodes, tail).expect("root"),
-                roots[&n]
-            );
-            // a path for another leaf does not fold this one
-            let other = leaves[(index as usize + 1) % leaves.len()];
-            assert_ne!(
-                fold_path_rust(&other, index as f64, siblings).ok(),
-                Some(roots[&n].to_vec())
-            );
-            folds += 1;
-        }
-    }
-    assert!(folds >= 40, "{folds} folds");
-    assert!(merkle_path_rust(5.0, 5.0, &upper.nodes, &blocks[&0], &blocks[&0]).is_err());
-}
-
-fn fixtures_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sdk/tests/fixtures")
-}
-
-/// The answers the package's offline tests decode, as the fixture node serves them. With
+/// The answers the package's offline tests decode, as a node serves them. With
 /// `HOWL_CLIENT_WRITE_FIXTURES=1` the files are written; otherwise they must match.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_package_fixture_answers_are_what_the_node_serves() {
+async fn the_package_fixtures_are_what_the_node_serves() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (_fixture, node) = fixture_node(dir.path()).await;
-    let routes = [
+    let notebook = Notebook::new(0);
+    let node = TestNode::start(
+        dir.path(),
+        &notebook,
+        howl_wire::PARAM_SET_D2048_CELL256_P16,
+    )
+    .await;
+    let unknown = format!(
+        "/howl/v1/logs?since=5&hash=0x{}&contracts=0x{}",
+        "00".repeat(32),
+        "00".repeat(8)
+    );
+    for (file, route, status) in [
         ("params.bin", "/howl/v1/params", StatusCode::OK),
-        (
-            "prefixes-0.bin",
-            "/howl/v1/prefixes?since=0",
-            StatusCode::OK,
-        ),
-        (
-            "prefixes-150.bin",
-            "/howl/v1/prefixes?since=150",
-            StatusCode::OK,
-        ),
-        ("block-0.bin", "/howl/v1/block/0", StatusCode::OK),
-        ("upper-0.bin", "/howl/v1/upper?since=0", StatusCode::OK),
-        (
-            "sync-100-0.bin",
-            "/howl/v1/sync?since=100&upper=0",
-            StatusCode::OK,
-        ),
-        (
-            "stale-161.bin",
-            "/howl/v1/prefixes?since=161",
-            StatusCode::CONFLICT,
-        ),
-    ];
-    let write = std::env::var("HOWL_CLIENT_WRITE_FIXTURES").is_ok_and(|v| v == "1");
-    let mut digests = String::new();
-    for (file, route, status) in routes {
+        ("logs.bin", "/howl/v1/logs", StatusCode::OK),
+        ("stale.bin", unknown.as_str(), StatusCode::CONFLICT),
+    ] {
         let (got, body) = node.http.get(route).await;
         assert_eq!(got, status, "{route}");
-        let path = fixtures_dir().join(file);
-        if write {
-            std::fs::create_dir_all(fixtures_dir()).expect("mkdir");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../sdk/tests/fixtures")
+            .join(file);
+        if std::env::var("HOWL_CLIENT_WRITE_FIXTURES").is_ok_and(|v| v == "1") {
             std::fs::write(&path, &body).expect("write");
-        } else {
-            let held = std::fs::read(&path)
-                .expect("fixture file; regenerate with HOWL_CLIENT_WRITE_FIXTURES=1");
-            assert_eq!(held, body, "{file}");
         }
-        let digest: String = Sha256::digest(&body)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        digests.push_str(&format!("{digest}  {file}\n"));
-    }
-    let sums = fixtures_dir().join("SHA256SUMS");
-    if write {
-        std::fs::write(&sums, &digests).expect("write");
-    } else {
-        assert_eq!(std::fs::read_to_string(&sums).expect("sums"), digests);
+        let held = std::fs::read(&path).expect("fixture; HOWL_CLIENT_WRITE_FIXTURES=1 writes them");
+        assert_eq!(held, body, "{file}");
     }
 }
 
@@ -799,8 +623,7 @@ fn set_2_batch_of(body: &[u8]) -> howl_wire::P16Batch {
 async fn set_2_sizes_on_the_wire_and_one_key_per_client() {
     use howl_wire::KeySource;
     let dir = tempfile::tempdir().expect("tempdir");
-    let (_fixture, node) =
-        fixture_node_set(dir.path(), howl_wire::PARAM_SET_D2048_CELL256_P16).await;
+    let (_, node) = small_node_set(dir.path(), howl_wire::PARAM_SET_D2048_CELL256_P16).await;
     let mut reader = client(&node).await;
     let key = reader.session_body_rust().to_vec();
     assert_eq!(key.len(), 4 + 15_394);
@@ -867,8 +690,7 @@ async fn set_2_sizes_on_the_wire_and_one_key_per_client() {
 #[tokio::test(flavor = "multi_thread")]
 async fn set_2_pads_cover_the_table_and_the_real_slot_moves() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (_fixture, node) =
-        fixture_node_set(dir.path(), howl_wire::PARAM_SET_D2048_CELL256_P16).await;
+    let (_, node) = small_node_set(dir.path(), howl_wire::PARAM_SET_D2048_CELL256_P16).await;
     let mut reader = client(&node).await;
     register(&node, &mut reader).await;
     let trials = 480u32;
@@ -885,7 +707,7 @@ async fn set_2_pads_cover_the_table_and_the_real_slot_moves() {
         let batch = reader
             .build_batch_rust(&[7, 8, 9, 10, 11, 12, 13, 14, 15], 160)
             .expect("batch");
-        slots[batch.slot_order()[0]] += 1;
+        slots[batch.real_slots()[0] as usize] += 1;
     }
     assert_eq!(shards.len(), 3, "{shards:?}");
     // Pearson's statistic against a uniform spread, held to the upper 1e-6 point of chi-square
@@ -905,14 +727,11 @@ async fn set_2_pads_cover_the_table_and_the_real_slot_moves() {
 async fn a_client_reads_under_the_set_its_node_names_and_no_other() {
     let one = tempfile::tempdir().expect("tempdir");
     let two = tempfile::tempdir().expect("tempdir");
-    let (_fixture, set_1) = fixture_node_set(one.path(), howl_wire::PARAM_SET_D2048_CELL256).await;
-    let (_fixture, set_2) =
-        fixture_node_set(two.path(), howl_wire::PARAM_SET_D2048_CELL256_P16).await;
+    let (_, set_1) = small_node_set(one.path(), howl_wire::PARAM_SET_D2048_CELL256).await;
+    let (_, set_2) = small_node_set(two.path(), howl_wire::PARAM_SET_D2048_CELL256_P16).await;
     let mut c1 = client(&set_1).await;
     let mut c2 = client(&set_2).await;
     assert_eq!((c1.param_set(), c2.param_set()), (1, 2));
-    let d = decode_answer_rust(&set_2.raw("/howl/v1/params").await).expect("params");
-    assert_eq!(d.param_set, 2);
 
     // A body of one set is refused by a node of the other: by its prefix, or for a set-1 key
     // by its size first.
@@ -1001,18 +820,13 @@ async fn a_client_reads_under_the_set_its_node_names_and_no_other() {
     // Another parameter set is refused outright.
     let mut set_3 = params.clone();
     set_3[3] = 3;
-    assert!(decode_answer_rust(&set_3).is_err());
     assert!(HowlClient::from_params(&set_3).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn set_2_reads_every_shard_as_set_1_does() {
-    let fixture = Fixture::load();
-    let (mut tree, _) = fixture_tree(&fixture);
-    let ext = extend(fixture.pool, &mut tree, fixture.head + 1, 300, 17, 0x5e72);
-    let mut logs = fixture.logs.clone();
-    logs.extend(ext.logs);
-    let total = 160 + ext.leaves.len() as u64;
+    let notebook = Notebook::new(500);
+    let total = notebook.cells.len() as u64;
     assert!(total > 2 * 2_048, "three shards");
     let mut nodes = Vec::new();
     let mut dirs = Vec::new();
@@ -1021,15 +835,7 @@ async fn set_2_reads_every_shard_as_set_1_does() {
         howl_wire::PARAM_SET_D2048_CELL256_P16,
     ] {
         let dir = tempfile::tempdir().expect("tempdir");
-        let chain = FakeChain::new(
-            fixture.pool,
-            fixture.first_block,
-            logs.clone(),
-            ext.last_block,
-        );
-        let mut node = TestNode::start_set(dir.path(), &fixture, chain, set);
-        node.catch_up().await;
-        nodes.push(node);
+        nodes.push(TestNode::start(dir.path(), &notebook, set).await);
         dirs.push(dir);
     }
     // both ends of every shard, and leaves inside each
@@ -1048,13 +854,6 @@ async fn set_2_reads_every_shard_as_set_1_does() {
     assert_eq!(reads[0].len(), positions.len());
     assert_eq!(reads[1], reads[0], "set 2's cells are set 1's");
     for (p, cell) in positions.iter().zip(&reads[1]) {
-        // the fixture's own leaves are known; every extension leaf is a note
-        let want = fixture.leaves.get(*p as usize).map(|l| l.cell.clone());
-        match want {
-            Some(Some(want)) => assert_eq!(*cell, want, "leaf {p}"),
-            Some(None) => assert!(cell.iter().all(|b| *b == 0), "leaf {p}"),
-            None => assert!(cell.iter().any(|b| *b != 0), "leaf {p}"),
-        }
+        assert_eq!(*cell, notebook.cells[*p as usize], "leaf {p}");
     }
-    assert!(reads[1].iter().all(|c| c[246..].iter().all(|b| *b == 0)));
 }

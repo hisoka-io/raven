@@ -1,8 +1,8 @@
 # @hisoka-io/howl-client-wasm
 
-The WebAssembly client that `@hisoka-io/raven-howl-client` runs on the device: it decodes a Howl
-node's answers, builds private cell reads under a session key drawn inside the wasm, and folds
-Merkle paths at a chosen leaf count.
+The WebAssembly client that `@hisoka-io/raven-howl-client` runs on the device: it builds private
+reads of a Howl node's rows under a key drawn inside the wasm, and opens their answers. For the
+Sepolia testnet.
 
 Three builds of one wasm, published as three packages:
 
@@ -10,7 +10,7 @@ Three builds of one wasm, published as three packages:
 |---|---|
 | `@hisoka-io/howl-client-wasm` | Node |
 | `@hisoka-io/howl-client-wasm-bundler` | a page built by a bundler (webpack, Vite, Rollup) |
-| `@hisoka-io/howl-client-wasm-web` | a Manifest V3 service worker, or any page that loads ES modules itself |
+| `@hisoka-io/howl-client-wasm-web` | a page or a Manifest V3 service worker, from its bytes |
 
 ## Install
 
@@ -25,22 +25,18 @@ A bundled page installs `@hisoka-io/howl-client-wasm-bundler@alpha` in its place
 
 ```ts
 import * as wasm from "@hisoka-io/howl-client-wasm";
-import { RavenHowlSource, fetchTransport } from "@hisoka-io/raven-howl-client";
+import { RavenHistorySource } from "@hisoka-io/raven-howl-client";
 
-const source = new RavenHowlSource({ transport: fetchTransport("https://howl.example"), wasm, field, keyMode: "session" });
+const source = new RavenHistorySource({ url: "https://howl-node.example", wasm });
 ```
 
-The `-web` build is initialised once before use. A service worker registers its listeners
-synchronously, so it starts reading the wasm bytes the extension ships at load and has each
-handler wait for them:
+The `-web` build is loaded with its bytes, which the source does before its first private read:
 
 ```ts
 import * as wasm from "@hisoka-io/howl-client-wasm-web";
 
-const ready = fetch(chrome.runtime.getURL("howl_client_wasm_bg.wasm"))
-  .then((response) => response.arrayBuffer())
-  .then((bytes) => wasm.initSync({ module: bytes }));
-// in each handler: await ready;
+const wasmBytes = await (await fetch("/howl_client_wasm_bg.wasm")).arrayBuffer();
+const source = new RavenHistorySource({ url: "https://howl-node.example", wasm, wasmBytes });
 ```
 
 Each package carries `howl_client_wasm_bg.wasm.sha256`, which `sha256sum -c` checks against the

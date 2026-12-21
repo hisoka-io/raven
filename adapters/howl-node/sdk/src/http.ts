@@ -1,87 +1,95 @@
 import { HowlError } from "./errors.js";
 
-/** One HTTP exchange with a node: the status and the body bytes. */
+/** One request and its answer, as `onExchange` reports it: body bytes, never the bodies. */
 export interface Exchange {
+  /** The path, without its query. */
+  readonly route: string;
+  readonly bytesUp: number;
+  /** 0 when the answer did not arrive whole. */
+  readonly bytesDown: number;
+  readonly ms: number;
+  /** `null` when no status arrived. */
+  readonly status: number | null;
+}
+
+export interface Answer {
   readonly status: number;
   readonly body: Uint8Array;
-  /** The response headers, when the transport has them; `Retry-After` is read from here. */
-  readonly headers?: { get(name: string): string | null };
+  readonly retryAfter: string | null;
 }
 
-/** How the client reaches a node. Swap it to add headers, a proxy or an anonymity network. */
-export interface HowlTransport {
-  get(path: string): Promise<Exchange>;
-  post(path: string, body: Uint8Array): Promise<Exchange>;
+export interface HttpOptions {
+  readonly url: string;
+  readonly fetch: typeof fetch;
+  readonly onExchange: ((exchange: Exchange) => void) | undefined;
 }
 
-/** Bytes moved through a transport, for callers that budget a sync. */
-export interface TransportStats {
-  requests: number;
-  bytesUp: number;
-  bytesDown: number;
+/** Waits `ms`, or rejects with its reason as soon as `stop` aborts. */
+export function pause(ms: number, stop: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (stop.aborted) return reject(stop.reason);
+    const onStop = (): void => {
+      clearTimeout(timer);
+      reject(stop.reason);
+    };
+    const timer = setTimeout(() => {
+      stop.removeEventListener("abort", onStop);
+      resolve();
+    }, ms);
+    stop.addEventListener("abort", onStop, { once: true });
+  });
 }
 
-// Failures of requests that got no response at all, outside a timeout or an abort.
-const unanswered = new WeakSet<HowlError>();
-
-/** Whether `e` is a `fetchTransport` failure before any response arrived. */
-export function neverAnswered(e: unknown): boolean {
-  return e instanceof HowlError && unanswered.has(e);
-}
-
-export interface FetchTransportOptions {
-  /** Defaults to the global `fetch`. */
-  readonly fetch?: typeof fetch;
-  /** Per request; default 30 s. */
-  readonly timeoutMs?: number;
-}
-
-/** A transport over `fetch` against `baseUrl` (no trailing path). */
-export function fetchTransport(
-  baseUrl: string,
-  options: FetchTransportOptions = {},
-): HowlTransport & { readonly stats: TransportStats } {
-  const doFetch = options.fetch ?? globalThis.fetch;
-  const timeoutMs = options.timeoutMs ?? 30_000;
-  const root = baseUrl.replace(/\/+$/, "");
-  const stats: TransportStats = { requests: 0, bytesUp: 0, bytesDown: 0 };
-  const send = async (path: string, init: RequestInit): Promise<Exchange> => {
-    const url = `${root}${path}`;
-    let response: Response;
-    try {
-      response = await doFetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-    } catch (e) {
-      const failure = new HowlError("Network", `${init.method ?? "GET"} ${path}: ${String(e)}`, {
-        cause: e,
-      });
-      // A timeout spent the caller's whole budget, and an abort was asked for.
-      const stopped = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
-      if (!stopped) unanswered.add(failure);
-      throw failure;
-    }
-    let body: Uint8Array;
-    try {
-      body = new Uint8Array(await response.arrayBuffer());
-    } catch (e) {
-      throw new HowlError("Network", `${path}: body did not arrive: ${String(e)}`, {
-        cause: e,
-      });
-    }
-    stats.requests += 1;
-    stats.bytesDown += body.length;
-    return { status: response.status, body, headers: response.headers };
-  };
-  return {
-    stats,
-    get: (path) => send(path, { method: "GET" }),
-    post: (path, body) => {
-      stats.bytesUp += body.length;
-      // copied into an ArrayBuffer-backed view, which every fetch accepts as a body
-      return send(path, {
-        method: "POST",
-        body: new Uint8Array(body),
-        headers: { "content-type": "application/octet-stream" },
-      });
-    },
-  };
+/**
+ * One exchange, over within `ms` whether or not `fetch` heeds its signal. Of the errors it throws,
+ * only a lost connection's has a `cause`.
+ */
+export async function exchange(
+  http: HttpOptions,
+  path: string,
+  body: Uint8Array | undefined,
+  ms: number,
+  stop: AbortSignal,
+): Promise<Answer> {
+  if (stop.aborted) throw stop.reason;
+  const started = performance.now();
+  const controller = new AbortController();
+  let status: number | null = null;
+  let bytesDown = 0;
+  let halt!: (why: unknown) => void;
+  const halted = new Promise<never>((_, reject) => {
+    halt = (why) => {
+      reject(why);
+      controller.abort(why);
+    };
+  });
+  const onStop = (): void => halt(stop.reason);
+  stop.addEventListener("abort", onStop, { once: true });
+  const timer = setTimeout(() => halt(new HowlError("Network", "the node gave no answer in time")), ms);
+  try {
+    const doFetch = http.fetch;
+    const request = doFetch(http.url + path, {
+      signal: controller.signal,
+      ...(body === undefined
+        ? {}
+        : { method: "POST", body: new Uint8Array(body), headers: { "content-type": "application/octet-stream" } }),
+    });
+    const response = await Promise.race([request, halted]);
+    status = response.status;
+    const bytes = new Uint8Array(await Promise.race([response.arrayBuffer(), halted]));
+    bytesDown = bytes.length;
+    return { status, body: bytes, retryAfter: response.headers.get("retry-after") };
+  } catch (e) {
+    throw e instanceof HowlError ? e : new HowlError("Network", "the node could not be reached", { cause: e });
+  } finally {
+    clearTimeout(timer);
+    stop.removeEventListener("abort", onStop);
+    http.onExchange?.({
+      route: path.split("?", 1)[0]!,
+      bytesUp: body?.length ?? 0,
+      bytesDown,
+      ms: performance.now() - started,
+      status,
+    });
+  }
 }

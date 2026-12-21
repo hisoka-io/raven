@@ -1,6 +1,6 @@
 // Run the suite and hold its counts to tests/EXPECTED_COUNTS.json, exactly: a suite that skips
 // (no node binary, a describe left as .skip, a file no longer collected) is a failure here, not
-// a green run with less in it. The counts are those of CI: HOWL_NODE_BIN set, HOWL_REPO unset.
+// a green run with less in it. The counts are those of CI: HOWL_NODE_BIN set, DARKPOOL unset.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,8 +13,8 @@ if (bin === "" || !existsSync(bin)) {
   console.error("check-test-count: HOWL_NODE_BIN must name a built node binary; the live suite would skip");
   process.exit(2);
 }
-if ((process.env.HOWL_REPO ?? "") !== "") {
-  console.error("check-test-count: unset HOWL_REPO; the pinned counts are those of a run without a Howl checkout");
+if ((process.env.DARKPOOL ?? "") !== "") {
+  console.error("check-test-count: unset DARKPOOL; the pinned counts are those of a run without a Howl checkout");
   process.exit(2);
 }
 

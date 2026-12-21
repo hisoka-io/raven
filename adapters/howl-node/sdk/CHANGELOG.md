@@ -1,30 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.2
 
-Breaking:
+This release reads the pool that runs on Sepolia, and pairs with a node that serves its log list
+(`GET /howl/v1/logs`) and with the wasm packages at `0.1.0-alpha.2`.
 
-- Wire version 2: every answer's header is 64 bytes and states `savedLeafCount`, the leaf count of
-  the pool's newest saved root (`CheckpointSaved`). This release pairs with a node of wire
-  version 2.
-- `HowlErrorKind` gains `"NotCheckpointed"`, for a leaf at or past the count a witness is built at,
-  and `HowlError` gains `root`, the root at that count.
-- `NoteCheck` gains `"unsaved"`: the tree's leaf at or past the saved count, pending until a saved
-  root covers it. `"confirmed"` is a note below the saved count.
-- `merkleWitness(index)` and `openSigningSession(indices)` build at `state.savedLeafCount`, the
-  count of the pool's newest saved root. `merkleWitness(index, count)` and
-  `openSigningSession(indices, count)` build at the count given, and a leaf at or past it is
-  `NotCheckpointed` on every path. A count past the verified tree is `Stale`.
-- `witnessSource` requires `leafCount`. `openWitnessSpend(options)` opens Howl's witness port for one
-  spend, every input at the newest saved count.
-- `SyncSnapshot` gains `savedLeafCount`; a snapshot from an earlier release loads at 0 and the next
-  sync sets it.
-
-Also:
-
-- `sync()` reports `savedLeafCount`, and `state` holds it.
-- The witness port takes Howl's `expectedLeafIndex` and confirms the wallet found the commitment
-  at that index.
+- `RavenHistorySource` is the package's one entry: `read({ minBlock, build, restore })` runs the
+  wallet's own reader and restore over the node's public logs, reads the rows the restore names
+  privately, and returns the history, the restored account and the block both are of.
+- `read` throws a short reason when the node is stopped, slow, busy or behind, and what `build`
+  throws. Every wait is a setting.
+- `fetch` and `wasmBytes` carry every request and load the wasm, so the page's own `fetch` stays unused.
+- `onExchange` reports every exchange: route, bytes up, bytes down, time and status.
+- `openedRows()` and the `openedRows` option keep rows across page loads.
+- It replaces `RavenHowlSource`, the tag-prefix feed, the Merkle witnesses, the multisig scan and the
+  `DiscoverySource` and `MerkleWitnessSource` ports: the wallet's restore builds all of it from logs.
+- The wasm packages export `HowlClient` and `HowlBatch`, and are 105 kB gzipped.
 
 ## 0.1.0-alpha.1
 

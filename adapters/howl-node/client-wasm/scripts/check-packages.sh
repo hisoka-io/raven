@@ -14,9 +14,9 @@ PKG_ROOT="${HOWL_PKG_ROOT:-${CRATE_DIR}}"
 LICENSE_FILE="${HOWL_LICENSE_FILE:-${CRATE_DIR}/../../../LICENSE}"
 WASM=howl_client_wasm_bg.wasm
 NAMES=(pkg-node:@hisoka-io/howl-client-wasm pkg-bundler:@hisoka-io/howl-client-wasm-bundler pkg-web:@hisoka-io/howl-client-wasm-web)
-# The JS surface of lib.rs and lean.rs. A name from a linked crate showing up here means that
+# The JS surface of lib.rs. A name from a linked crate showing up here means that
 # crate's exports reached this cdylib.
-EXPORTS="HowlAnswer HowlBatch HowlCells HowlClient HowlTree blockNode decodeAnswer foldPath initPanicHook merklePath treeRoot wireConstants"
+EXPORTS="HowlBatch HowlClient"
 # What the web loader adds: its initialisers (the default export is __wbg_init) and their types.
 WEB_EXPORTS="InitInput InitOutput SyncInitInput __wbg_init initSync"
 COMMON_FILES="LICENSE README.md howl_client_wasm.d.ts howl_client_wasm.js ${WASM} ${WASM}.sha256 package.json"
