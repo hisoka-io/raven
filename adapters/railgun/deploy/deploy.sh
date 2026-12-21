@@ -26,7 +26,8 @@ Proxy      container NAME-caddy on the host network. It serves HTTPS for HOST (a
            certificate, which needs HOST's A record pointing here and port 80 reachable) and
            proxies to 127.0.0.1:PORT. It drops any client cf-connecting-ip header. The node
            trusts forwarding headers only from the address Caddy reaches it from (the host
-           side of network NAME-net).
+           side of network NAME-net). The sites in NAME-sites, which howl.sh writes, are served
+           too, whichever script runs last.
 IPv6       Caddy listens on IPv4 only and --print-sg opens no IPv6 port: the node's rate limit
            keys an IPv6 client per /128 address, and one client can hold a whole /64. Publish
            only an A record for HOST. The script says so when this host has a global IPv6
@@ -161,13 +162,6 @@ require_pinned_image "$image"
 ((with_caddy == 0)) || require_pinned_image "$caddy_image"
 
 node=$name-node caddy=$name-caddy net=$name-net data=$name-data secrets=$name-secrets
-if ((EUID == 0)); then
-  etc=/etc/raven unit_dir=/etc/systemd/system systemctl=(systemctl) wanted_by=multi-user.target
-else
-  etc=${XDG_CONFIG_HOME:-$HOME/.config}/raven unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
-  systemctl=(systemctl --user) wanted_by=default.target
-fi
-alert_env=$etc/$name-alert.env
 
 if ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
   echo "note: this host has a global IPv6 address. Caddy listens on IPv4 only; publish only an A record for ${hostname:-the node}."
@@ -239,7 +233,7 @@ require_clean_container_env "$node"
 if ((with_caddy)); then
   say "starting $caddy for $hostname"
   mkdir -p "$etc"
-  install -m 0644 "$here/Caddyfile" "$etc/$name-Caddyfile"
+  proxy_config "$name" | install -m 0644 /dev/stdin "$etc/$name-Caddyfile"
   if docker inspect "$caddy" >/dev/null 2>&1; then docker rm -f "$caddy" >/dev/null; fi
   docker run -d --name "$caddy" \
     --network host \
@@ -256,57 +250,9 @@ fi
 
 if ((with_units)); then
   say "systemd units in $unit_dir"
-  mkdir -p "$etc" "$unit_dir"
-  install -m 0755 "$here/check.sh" "$etc/$name-check.sh"
-  if [[ ! -f $alert_env ]]; then
-    (umask 077; cat >"$alert_env" <<EOF
-# Read by $name-check.sh; see its --help for the thresholds. With no webhook, alerts go to the
-# journal only.
-RAVEN_ALERT_WEBHOOK=
-EOF
-    )
-  fi
   containers=$node
   ((with_caddy == 0)) || containers="$node $caddy"
-  docker_unit=""
-  ((EUID != 0)) || docker_unit=$'After=docker.service\nWants=docker.service'
-  cat >"$unit_dir/$name-containers.service" <<EOF
-[Unit]
-Description=Start the $name node containers at boot
-$docker_unit
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=$(command -v docker) start $containers
-
-[Install]
-WantedBy=$wanted_by
-EOF
-  cat >"$unit_dir/$name-check.service" <<EOF
-[Unit]
-Description=Check the $name node and send alerts
-
-[Service]
-Type=oneshot
-Environment=RAVEN_NAME=$name RAVEN_PORT=$port
-EnvironmentFile=$alert_env
-ExecStart=$etc/$name-check.sh
-EOF
-  cat >"$unit_dir/$name-check.timer" <<EOF
-[Unit]
-Description=Check the $name node every minute
-
-[Timer]
-OnBootSec=2min
-OnUnitActiveSec=1min
-
-[Install]
-WantedBy=timers.target
-EOF
-  "${systemctl[@]}" daemon-reload
-  "${systemctl[@]}" enable "$name-containers.service" >/dev/null 2>&1
-  "${systemctl[@]}" enable --now "$name-check.timer" >/dev/null 2>&1
+  install_units "$name" "$port" "$containers"
 fi
 
 say "waiting for $node"

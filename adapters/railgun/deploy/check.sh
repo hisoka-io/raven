@@ -7,7 +7,7 @@ Usage: check.sh [--help]
 
 One check of a node deploy.sh installed. deploy.sh runs it every minute from a systemd timer.
 It alerts when:
-  readiness  /v1/health/ready does not answer 200 (the node is down, starting a cold sync
+  readiness  RAVEN_READY_PATH does not answer 200 (the node is down, starting a cold sync
              with no rows yet, or a list feed has stopped)
   behind     a list has not been caught up with upstream for more than RAVEN_BEHIND_SECS, or
              upstream last answered its feed more than RAVEN_BEHIND_SECS ago (a caught-up feed
@@ -28,6 +28,8 @@ Exits 1 while any alert holds.
 
 Environment (defaults in brackets):
   RAVEN_NAME [raven]  RAVEN_PORT [8080]  RAVEN_ALERT_WEBHOOK []
+  RAVEN_READY_PATH [/v1/health/ready]  RAVEN_DATA_DIR [/srv/raven/data]
+  RAVEN_PROCESS [raven-railgun] (the node's process name in its container)
   RAVEN_BEHIND_SECS [900]  RAVEN_MAX_LAG_ROWS [500]  RAVEN_MAX_FAILURES [5]
   RAVEN_MIN_FREE_MB [2048]
   RAVEN_MAX_RSS_MB [3072] (three quarters of deploy.sh's default 4g cap)
@@ -40,6 +42,9 @@ EOF
 name=${RAVEN_NAME:-raven}
 port=${RAVEN_PORT:-8080}
 node=$name-node
+ready_path=${RAVEN_READY_PATH:-/v1/health/ready}
+data_dir=${RAVEN_DATA_DIR:-/srv/raven/data}
+process=${RAVEN_PROCESS:-raven-railgun}
 behind_secs=${RAVEN_BEHIND_SECS:-900}
 max_lag=${RAVEN_MAX_LAG_ROWS:-500}
 max_failures=${RAVEN_MAX_FAILURES:-5}
@@ -54,7 +59,7 @@ now=$(date +%s)
 alerts=()
 add() { alerts+=("$1: $2"); }
 
-reply=$(curl -s -m 5 -w '\n%{http_code}' "http://127.0.0.1:$port/v1/health/ready")
+reply=$(curl -s -m 5 -w '\n%{http_code}' "http://127.0.0.1:$port$ready_path")
 code=${reply##*$'\n'}
 body=${reply%$'\n'*}
 if [[ $code != 200 ]]; then
@@ -105,14 +110,14 @@ if ((feeds_seen)); then
 fi
 
 if [[ $(docker inspect -f '{{.State.Running}}' "$node" 2>/dev/null) == true ]]; then
-  free_kb=$(docker exec "$node" df -Pk /srv/raven/data | awk 'NR == 2 { print $4 }')
+  free_kb=$(docker exec "$node" df -Pk "$data_dir" | awk 'NR == 2 { print $4 }')
   if [[ $free_kb =~ ^[0-9]+$ ]] && ((free_kb / 1024 < min_free_mb)); then
     add disk "$((free_kb / 1024)) MB free on the data volume"
   fi
   # The process under tini, by name: PID 1 is tini.
   rss_kb=$(docker exec "$node" sh -c 'for p in /proc/[0-9]*; do
-      [ "$(cat "$p/comm" 2>/dev/null)" = raven-railgun ] && sed -n "s/^VmRSS:[[:space:]]*\([0-9]*\).*/\1/p" "$p/status"
-    done')
+      [ "$(cat "$p/comm" 2>/dev/null)" = "$1" ] && sed -n "s/^VmRSS:[[:space:]]*\([0-9]*\).*/\1/p" "$p/status"
+    done' sh "$process")
   if [[ $rss_kb =~ ^[0-9]+$ ]] && ((rss_kb / 1024 > max_rss_mb)); then
     add rss "node holds $((rss_kb / 1024)) MB resident"
   fi

@@ -17,7 +17,8 @@ fresh() {
   cp "$adapter/cli/src/serve_production_multi.rs" "$scratch/a/cli/src/"
   cp "$adapter/http/src/lib.rs" "$scratch/a/http/src/"
   cp "$adapter"/deploy/railway/* "$scratch/a/deploy/railway/"
-  cp "$adapter/deploy/lib.sh" "$adapter/deploy/Caddyfile" "$adapter/deploy/deploy.sh" "$scratch/a/deploy/"
+  cp "$adapter/deploy/lib.sh" "$adapter/deploy/Caddyfile" "$adapter/deploy/deploy.sh" \
+    "$adapter/deploy/howl.sh" "$adapter/deploy/howl-sepolia.env" "$adapter/deploy/check.sh" "$scratch/a/deploy/"
 }
 
 run_gate() { DEPLOY_CHECK_ROOT=$scratch/a "$gate" 2>&1; }
@@ -98,5 +99,42 @@ expect "Railway token set unsealed" "without sealing" deploy/railway/configure.s
 # shellcheck disable=SC2016
 expect "Railway token set by a plain upsert" "without sealing" deploy/railway/configure.sh \
   '$a jq -n --arg v x '"'"'{i: {name: "RAVEN_BEARER_TOKEN", value: $v}}'"'"' | gql'
+
+expect "second node published on every address" "howl.sh publishes beyond loopback" deploy/howl.sh \
+  's/--publish "127.0.0.1:/--publish "0.0.0.0:/'
+# shellcheck disable=SC2016
+expect "deploy.sh drops the added sites" "a later deploy.sh run drops the second host" deploy/deploy.sh \
+  's|^  proxy_config "$name" .*|  install -m 0644 "$here/Caddyfile" "$etc/$name-Caddyfile"|'
+# shellcheck disable=SC2016
+expect "howl.sh skips the config check" "goes on with a config Caddy refuses" deploy/howl.sh \
+  's/^  || die "$caddy refuses .*/  || true/'
+expect "howl.sh takes any variable" "takes any variable" deploy/howl.sh '/^! grep -qvE /d'
+# shellcheck disable=SC2016
+expect "howl.sh publishes before ready" "publishes a node that is not ready" deploy/howl.sh \
+  's/^say "starting $node"$/mkdir -p "${site%\/*}"; render_site >"$site"; reload_proxy/'
+expect "howl.sh restarts the proxy" "touches the first node's containers" deploy/howl.sh \
+  's/kill -USR1 1/true/; s/"successfully reloaded config"/"never"/; s/sleep 0.5/true/'
+# shellcheck disable=SC2016
+expect "howl.sh signals with docker kill" "cancels the restart policy" deploy/howl.sh \
+  's/^    docker exec "$caddy" sh -c .*/    docker kill -s USR1 "$caddy"/'
+expect "an extra route let through" "not exactly the wallet's" deploy/howl.sh \
+  's|^\(\t*path /howl/v1/params .*\)$|\1 /howl/v1/status|'
+expect "an extra method let through" "not exactly the wallet's" deploy/howl.sh 's/method GET POST OPTIONS$/& DELETE/'
+expect "closed routes not refused" "no 'respond @closed 404'" deploy/howl.sh '/respond @closed 404/d'
+expect "body cap dropped" "no 'max_size 2MB'" deploy/howl.sh '/max_size 2MB/d'
+expect "responses buffered" "no 'flush_interval -1'" deploy/howl.sh '/flush_interval -1/d'
+expect "second node with swap" "without --memory 1g" deploy/howl.sh 's/ --memory-swap 1g//'
+expect "second node with a writable root" "without --read-only" deploy/howl.sh 's/--read-only //'
+expect "second node keeps capabilities" "without --cap-drop ALL" deploy/howl.sh 's/--cap-drop ALL //'
+# shellcheck disable=SC2016
+expect "second node not started at boot" "does not start at boot" deploy/lib.sh \
+  's/^ExecStart=.* start $containers$/ExecStart=true start raven-node raven-caddy/'
+expect "second node checked on the first's route" "reads the first node's route" deploy/howl.sh \
+  's|RAVEN_READY_PATH=/howl/v1/ready ||'
+# shellcheck disable=SC2016
+expect "remove leaves the host in the proxy" "does not give the first site's config back" deploy/howl.sh \
+  's|^    mv "$site" "$removed/"$|    true|'
+expect "remove deletes the volume" "deletes the volume unasked" deploy/howl.sh \
+  's/^  if ((delete_data)) \&\&/  if/'
 
 exit $failed

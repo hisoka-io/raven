@@ -22,7 +22,11 @@
 #  11. RAVEN_APPROXIMATE_PACKING_GADGET is the one switch for the served gadget: unset or false,
 #      the entrypoint and deploy/lib.sh render_config write the default config byte for byte; true
 #      adds exactly approximate_packing_gadget = true under [global]; and deploy/lib.sh sizes a
-#      seat from the same variable, 49 KiB or the approximate set's 36.
+#      seat from the same variable, 49 KiB or the approximate set's 36;
+#  12. deploy.sh and howl.sh, run against a stub docker, keep both hosts in the proxy whichever runs
+#      last; howl.sh leaves the first node and the proxy container alone, runs its container
+#      confined, publishes only the wallet's routes and only once ready, changes nothing on a config Caddy refuses, and its
+#      --remove gives the first site's config back byte for byte.
 # DEPLOY_CHECK_ROOT points it at a copy of the adapter directory (its selftest does).
 set -uo pipefail
 
@@ -56,11 +60,13 @@ grep -qE '^[[:space:]]*header_up -Cf-Connecting-Ip$' "$root/deploy/Caddyfile" \
 grep -qE '^[[:space:]]*default_bind tcp4/[^[:space:]]+$' "$root/deploy/Caddyfile" \
   || fail "deploy/Caddyfile does not bind IPv4 only (default_bind tcp4/...)"
 
-publishes=$(grep -oE -- '--publish "[^"]*"' "$root/deploy/deploy.sh")
-[[ -n $publishes ]] || fail "deploy/deploy.sh publishes no port"
-while IFS= read -r p; do
-  [[ -z $p || $p == '--publish "127.0.0.1:'* ]] || fail "deploy/deploy.sh publishes beyond loopback: $p"
-done <<<"$publishes"
+for script in deploy.sh howl.sh; do
+  publishes=$(grep -oE -- '--publish "[^"]*"' "$root/deploy/$script")
+  [[ -n $publishes ]] || fail "deploy/$script publishes no port"
+  while IFS= read -r p; do
+    [[ -z $p || $p == '--publish "127.0.0.1:'* ]] || fail "deploy/$script publishes beyond loopback: $p"
+  done <<<"$publishes"
+done
 
 template=$root/examples/mainnet-ppoi.toml
 memory=$(grep -oE '^image=.* memory=[0-9]+[a-z]*$' "$root/deploy/deploy.sh" | grep -oE '[0-9]+[a-z]*$')
@@ -184,6 +190,110 @@ else
   [[ ${lib_default%%$'\n'*} == 49 ]] || fail "deploy/lib.sh SEAT_KIB is ${lib_default%%$'\n'*} with the switch unset, not 49"
   ! lib_under yes >/dev/null 2>&1 || fail "deploy/lib.sh accepts RAVEN_APPROXIMATE_PACKING_GADGET=yes"
 fi
+
+two_nodes() (
+  bad() { echo "check-deploy: $1"; exit 1; }
+  ((EUID != 0)) || bad "run as root, deploy.sh would write to /etc; run this as another user"
+  exec </dev/null
+  fake=$(mktemp -d "${TMPDIR:-/tmp}/check-deploy.XXXXXX")
+  trap 'rm -rf "$fake"' EXIT
+  mkdir "$fake/bin" "$fake/up"
+  cat >"$fake/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+echo "docker $*" >>"$FAKE/calls"
+last=${*: -1}
+case "$1 ${2:-}" in
+  "network inspect") echo 172.30.0.1 ;;
+  "run --rm") cat >/dev/null ;;
+  "run -d") echo "$*" >"$FAKE/up/$4" ;;
+  "inspect "*)
+    [[ -f $FAKE/up/$last ]] || exit 1
+    case $* in *Running*) echo true ;; *Status*) echo running ;; esac ;;
+  "rm "*) rm "$FAKE/up/$last" ;;
+  "exec "*)
+    case $* in
+      *"caddy validate"*) cat >/dev/null; [[ ! -f $FAKE/refuse ]] ;;
+      *" cat "*) cat "$XDG_CONFIG_HOME/raven/raven-Caddyfile" ;;
+    esac ;;
+  "logs "*) echo "successfully reloaded config from file" ;;
+esac
+EOF
+  cat >"$fake/bin/curl" <<'EOF'
+#!/bin/sh
+case "$*" in
+  */howl/v1/ready) cat "$FAKE/howl_code" ;;
+  */howl/v1/health) echo "ok leaves=3 block=9 shards=1" ;;
+  *) echo '{"mirror_feeds":[{"state":"caught_up","rows_held":1,"upstream_rows":1,"consecutive_failures":0}]}' ;;
+esac
+EOF
+  printf '#!/bin/sh\n' >"$fake/bin/systemctl"
+  chmod +x "$fake/bin"/*
+  export FAKE=$fake XDG_CONFIG_HOME=$fake/config PATH=$fake/bin:$PATH
+  printf 200 >"$fake/howl_code"
+  etc=$fake/config/raven units=$fake/config/systemd/user live=$fake/config/raven/raven-Caddyfile
+  image=sha256:$(printf '0%.0s' {1..64})
+  first() {
+    out=$(bash "$root/deploy/deploy.sh" --image "$image" --hostname first.example --wait 1 \
+      --template "$root/examples/sepolia-ppoi.toml" 2>&1) || bad "deploy.sh failed under the stub: $out"
+  }
+  second() { bash "$root/deploy/howl.sh" --image "$image" --hostname second.example --wait 0 "$@" 2>&1; }
+
+  first
+  cmp -s "$live" "$root/deploy/Caddyfile" || bad "deploy.sh alone does not install the Caddyfile as it is"
+  cp "$live" "$fake/alone"
+
+  touch "$fake/refuse"
+  ! second >/dev/null || bad "howl.sh goes on with a config Caddy refuses"
+  rm "$fake/refuse"
+  [[ ! -f $fake/up/howl-node ]] || bad "howl.sh starts a node whose config Caddy refuses"
+  cmp -s "$live" "$fake/alone" || bad "a config Caddy refuses still changes the proxy"
+  echo "PORT=1" >"$fake/extra.env"
+  ! second --env-file "$fake/extra.env" >/dev/null || bad "howl.sh takes any variable from --env-file"
+  printf 503 >"$fake/howl_code"
+  ! second >/dev/null || bad "howl.sh reports a node that is not ready as installed"
+  cmp -s "$live" "$fake/alone" || bad "howl.sh publishes a node that is not ready"
+  printf 200 >"$fake/howl_code"
+
+  : >"$fake/calls"
+  out=$(second) || bad "howl.sh failed under the stub: $out"
+  [[ $out == *"leaves=3"* ]] || bad "howl.sh does not print the leaf count"
+  ! grep -E '^docker kill' "$fake/calls" || bad "howl.sh signals with docker kill, which cancels the restart policy"
+  ! grep -E '^docker (stop|rm|restart|run) .*raven-(node|caddy)' "$fake/calls" || bad "howl.sh touches the first node's containers"
+  grep -q "kill -USR1 1" "$fake/calls" || bad "howl.sh does not make Caddy take the new config"
+  cp "$live" "$fake/both"
+  cmp -s -n "$(stat -c %s "$fake/alone")" "$live" "$fake/alone" || bad "howl.sh changes the first site's config"
+  for line in 'second.example {' 'respond @closed 404' 'max_size 2MB' 'flush_interval -1' 'reverse_proxy 127.0.0.1:8645 {'; do
+    grep -qF "$line" "$live" || bad "the second site has no '$line'"
+  done
+  routes=$(sed -n '/@closed not {$/,/}$/p' "$live" | tr -d '\t')
+  [[ $routes == "@closed not {
+method GET POST OPTIONS
+path /howl/v1/params /howl/v1/session /howl/v1/notes /howl/v1/logs /howl/v1/ready /howl/v1/health
+}" ]] || bad "the second site's public routes are not exactly the wallet's: $routes"
+  for flag in '--user 1500:1500' '--read-only' '--cap-drop ALL' '--security-opt no-new-privileges' \
+    '--memory 1g --memory-swap 1g' '--restart on-failure' '--log-opt max-size=' '--volume howl-data:/data'; do
+    grep -qF -- "$flag" "$fake/up/howl-node" || bad "howl.sh runs its container without $flag"
+  done
+
+  first
+  cmp -s "$live" "$fake/both" || bad "a later deploy.sh run drops the second host"
+  out=$(second) || bad "a howl.sh rerun failed under the stub: $out"
+  cmp -s "$live" "$fake/both" || bad "a howl.sh rerun changes the proxy config"
+  grep -q 'start raven-node raven-caddy$' "$units/raven-containers.service" || bad "the first node does not start at boot"
+  grep -q 'start howl-node$' "$units/howl-containers.service" || bad "the second node does not start at boot"
+  [[ -f $units/raven-check.timer && -f $units/howl-check.timer ]] || bad "a node is not checked every minute"
+  grep -q 'RAVEN_READY_PATH=/howl/v1/ready' "$units/howl-check.service" || bad "the second check reads the first node's route"
+
+  : >"$fake/calls"
+  out=$(bash "$root/deploy/howl.sh" --remove 2>&1) || bad "howl.sh --remove failed under the stub: $out"
+  cmp -s "$live" "$fake/alone" || bad "howl.sh --remove does not give the first site's config back"
+  [[ ! -f $fake/up/howl-node && ! -f $units/howl-containers.service && ! -f $units/howl-check.timer ]] \
+    || bad "howl.sh --remove leaves its container or units"
+  ! grep -E '^docker volume rm' "$fake/calls" || bad "howl.sh --remove deletes the volume unasked"
+  [[ -f $fake/up/raven-node && -f $units/raven-check.timer && -f $etc/raven-check.sh ]] \
+    || bad "howl.sh --remove takes the first node with it"
+)
+two_nodes || failed=1
 
 ((failed == 0)) && echo "check-deploy: ok"
 exit $failed

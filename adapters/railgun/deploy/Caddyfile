@@ -1,6 +1,6 @@
 # deploy.sh runs this in a Caddy container on the host network and sets the RAVEN_* values.
 {
-	# Nothing reconfigures it at runtime: deploy.sh replaces the container.
+	# A new config comes with a new container or a signal, never over HTTP.
 	admin off
 	# IPv4 only: the node's rate limit keys an IPv6 client per /128, and one client holds a /64.
 	# tcp4 because a bare 0.0.0.0 opens a dual-stack socket that also accepts IPv6.

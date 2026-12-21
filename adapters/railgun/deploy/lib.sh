@@ -1,4 +1,4 @@
-# Shared by deploy.sh and backup.sh; sourced, never run.
+# Shared by deploy.sh, howl.sh and backup.sh; sourced, never run.
 # shellcheck shell=bash disable=SC2034  # the constants are read by the scripts that source this
 
 # The image runs as this user, and its volumes are created owned by it.
@@ -25,6 +25,14 @@ FORBIDDEN_ENV=(RAVEN_PROFILE_RESPOND)
 # one, measured at 35.96 KiB. Headroom covers the queries in flight.
 NODE_PEAK_MIB=4400
 HEADROOM_MIB=1024
+
+# Where the units and files of the running user go.
+if ((EUID == 0)); then
+  etc=/etc/raven unit_dir=/etc/systemd/system systemctl=(systemctl) wanted_by=multi-user.target
+else
+  etc=${XDG_CONFIG_HOME:-$HOME/.config}/raven unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+  systemctl=(systemctl --user) wanted_by=default.target
+fi
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -210,4 +218,66 @@ wait_caught_up() {  # container port secs
     fi
     sleep 1
   done
+}
+
+# The proxy's whole config: the Caddyfile beside this file, then every added site.
+proxy_config() {  # proxy_name [site file to leave out]
+  local site
+  cat "$(dirname "${BASH_SOURCE[0]}")/Caddyfile" || return 1
+  for site in "$etc/$1-sites"/*.caddy; do
+    [[ ! -f $site || $site == "${2:-}" ]] || cat "$site"
+  done
+}
+
+# The unit that starts the containers at boot, and the timer that runs check.sh every minute.
+install_units() {  # name port containers [more Environment= settings for check.sh]
+  local name=$1 port=$2 containers=$3 settings=${4:-} alert_env=$etc/$1-alert.env docker_unit=""
+  mkdir -p "$etc" "$unit_dir"
+  install -m 0755 "$(dirname "${BASH_SOURCE[0]}")/check.sh" "$etc/$name-check.sh"
+  if [[ ! -f $alert_env ]]; then
+    (umask 077; cat >"$alert_env" <<EOF
+# Read by $name-check.sh; see its --help for the thresholds. With no webhook, alerts go to the
+# journal only.
+RAVEN_ALERT_WEBHOOK=
+EOF
+    )
+  fi
+  ((EUID != 0)) || docker_unit=$'After=docker.service\nWants=docker.service'
+  cat >"$unit_dir/$name-containers.service" <<EOF
+[Unit]
+Description=Start the $name node containers at boot
+$docker_unit
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$(command -v docker) start $containers
+
+[Install]
+WantedBy=$wanted_by
+EOF
+  cat >"$unit_dir/$name-check.service" <<EOF
+[Unit]
+Description=Check the $name node and send alerts
+
+[Service]
+Type=oneshot
+Environment=RAVEN_NAME=$name RAVEN_PORT=$port${settings:+ $settings}
+EnvironmentFile=$alert_env
+ExecStart=$etc/$name-check.sh
+EOF
+  cat >"$unit_dir/$name-check.timer" <<EOF
+[Unit]
+Description=Check the $name node every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target
+EOF
+  "${systemctl[@]}" daemon-reload
+  "${systemctl[@]}" enable "$name-containers.service" >/dev/null 2>&1
+  "${systemctl[@]}" enable --now "$name-check.timer" >/dev/null 2>&1
 }
