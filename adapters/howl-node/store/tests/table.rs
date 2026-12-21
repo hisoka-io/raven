@@ -656,3 +656,24 @@ fn a_sealed_shard_replaced_by_another_well_formed_file_is_refused() {
     std::fs::write(&path, &good).expect("restore");
     assert_eq!(open(&dir).leaf_count(), ROWS_PER_SHARD as u64 + 9);
 }
+
+#[test]
+fn a_table_of_another_row_layout_is_refused_and_left_as_it_is() {
+    use raven_storage::{Manifest, StoreLayout};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open(&dir);
+    store.append(&batch(0, 30, 1)).expect("append");
+    drop(store);
+    let layout = StoreLayout::open(dir.path()).expect("layout");
+    let mut manifest = Manifest::load(&layout).expect("reads").expect("a manifest");
+    let current = manifest.encoder_label.clone();
+    manifest.encoder_label = "howl-note-v1+tag-low6".to_owned();
+    manifest.save(&layout).expect("saves");
+    assert!(NoteStore::open(dir.path(), CHAIN_ID, POOL).is_err());
+
+    // Only the label was in the way.
+    manifest.encoder_label = current;
+    manifest.save(&layout).expect("saves");
+    let store = NoteStore::open(dir.path(), CHAIN_ID, POOL).expect("open");
+    assert_eq!(store.leaf_count(), 30);
+}

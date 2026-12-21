@@ -2,22 +2,23 @@
 //! word, minus the sealed words a private row carries.
 //!
 //! It is held in memory and read again from the chain at start. The list is the same for every
-//! caller. A caller that holds it up to a block asks for the rest by that block's number and hash,
-//! and is told to start again when that block is no longer the chain's, or when a contract named
-//! since has logs the caller could not have seen.
+//! caller. A caller that holds part of it asks for the rest by its [`Position`], and is told to
+//! start again when that position's block is no longer the chain's, or when a contract named since
+//! has logs the caller could not have seen.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use howl_indexer::{inserts_leaf, named_contract, sealed_words, IndexError};
-use howl_wire::list::{ListLog, LogPage};
+use howl_wire::list::{ListLog, LogPage, Position};
+use sha2::{Digest, Sha256};
 
 use crate::chain::BlockLog;
 
 const WORD: usize = 32;
 
 /// Bytes of logs one answer carries before it is cut at the end of a block.
-pub const PAGE_BYTES: usize = 4 << 20;
+pub const PAGE_BYTES: usize = 1 << 20;
 
 /// One log of the list and the block it is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,12 +31,14 @@ pub struct Listed {
     pub leaf: Option<[u8; 32]>,
 }
 
-/// A contract the pool named, and what a caller that stopped before then missed.
+/// A contract the pool named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Named {
     address: [u8; 20],
     /// Block of the log that named it first.
     block: u64,
+    /// Block of its own first log, which may be before it was named.
+    first_log: Option<u64>,
 }
 
 /// The list up to one block.
@@ -47,7 +50,20 @@ pub struct LogList {
     /// The last block read, `None` before any.
     through: Option<u64>,
     logs: Vec<Arc<Listed>>,
+    /// In the order the pool named them.
     named: Vec<Named>,
+}
+
+/// The name of the set of contracts `named` adds to the pool and its keystore.
+fn contracts(named: &[Named]) -> [u8; 8] {
+    let mut hash = Sha256::new();
+    for named in named {
+        hash.update(named.address);
+    }
+    let digest: [u8; 32] = hash.finalize().into();
+    let mut out = [0u8; 8];
+    out.iter_mut().zip(digest).for_each(|(slot, b)| *slot = b);
+    out
 }
 
 impl LogList {
@@ -124,22 +140,30 @@ impl LogList {
     /// # Errors
     /// As [`Self::newly_named`]; the list is unchanged then.
     pub fn extend(&mut self, through: u64, logs: &[BlockLog]) -> Result<(), IndexError> {
-        let mut named = Vec::new();
-        for address in self.newly_named(logs)? {
-            for logged in logs.iter().filter(|logged| logged.log.address == self.pool) {
-                if named_contract(&logged.log)? == Some(address) {
-                    named.push(Named {
-                        address,
-                        block: logged.log.block_number,
-                    });
-                }
+        let mut named: Vec<(u64, u64, [u8; 20])> = Vec::new();
+        let new = self.newly_named(logs)?;
+        for logged in logs.iter().filter(|logged| logged.log.address == self.pool) {
+            if let Some(address) = named_contract(&logged.log)?.filter(|a| new.contains(a)) {
+                named.push((logged.log.block_number, logged.log.log_index, address));
             }
         }
-        named.sort_by_key(|named: &Named| named.block);
-        for new in named {
-            if self.named.iter().all(|held| held.address != new.address) {
-                self.named.push(new);
+        named.sort_unstable();
+        for (block, _, address) in named {
+            if self.named.iter().all(|held| held.address != address) {
+                self.named.push(Named {
+                    address,
+                    block,
+                    first_log: None,
+                });
             }
+        }
+        for named in &mut self.named {
+            named.first_log = logs
+                .iter()
+                .filter(|logged| logged.log.address == named.address)
+                .map(|logged| logged.log.block_number)
+                .chain(named.first_log)
+                .min();
         }
         self.through = Some(through);
         if logs.is_empty() {
@@ -173,6 +197,9 @@ impl LogList {
         let held: BTreeSet<[u8; 20]> = self.addresses().into_iter().collect();
         self.logs
             .retain(|listed| listed.log.block <= block && held.contains(&listed.log.address));
+        for named in &mut self.named {
+            named.first_log = named.first_log.filter(|first| *first <= block);
+        }
     }
 
     /// The leaves the listed logs insert, in order.
@@ -180,77 +207,57 @@ impl LogList {
         self.logs.iter().filter_map(|listed| listed.leaf.as_ref())
     }
 
-    /// The first block from which on a position is held whole: a caller that stopped before it lacks
-    /// the logs a contract emitted before the pool named it.
-    fn whole_from(&self) -> u64 {
-        self.named
-            .iter()
-            .filter(|named| {
-                self.logs
-                    .iter()
-                    .take_while(|listed| listed.log.block < named.block)
-                    .any(|listed| listed.log.address == named.address)
-            })
-            .map(|named| named.block)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Whether a caller that holds the list up to `block`, whose hash is `hash`, holds all of it up
-    /// to there. `marks` are blocks the table vouches for beside the ones that hold a log.
+    /// Whether what a caller at `position` holds is the start of this list.
     #[must_use]
-    pub fn continues(&self, block: u64, hash: &[u8; 32], marks: &[(u64, [u8; 32])]) -> bool {
-        if self.through.is_none_or(|through| block > through) {
-            return false;
-        }
-        let start = self.logs.partition_point(|listed| listed.log.block < block);
-        let on_chain = match self.logs.get(start) {
-            Some(listed) if listed.log.block == block => listed.block_hash == *hash,
-            _ => marks.contains(&(block, *hash)),
-        };
-        on_chain
-            && self.named.iter().all(|named| {
-                named.block <= block
-                    || self
-                        .logs
-                        .iter()
-                        .take_while(|listed| listed.log.block <= block)
-                        .all(|listed| listed.log.address != named.address)
-            })
-    }
-
-    /// The logs after block `after` (from the first when `None`), cut at the end of a block once
-    /// they pass `limit` bytes, at a block [`Self::continues`] takes up from. `tip` is the hash of the
-    /// last block held.
-    #[must_use]
-    pub fn page(&self, after: Option<u64>, tip: [u8; 32], limit: usize) -> LogPage {
-        let through = self.through.unwrap_or(0);
-        let start = after.map_or(0, |after| {
-            self.logs
-                .partition_point(|listed| listed.log.block <= after)
+    pub fn continues(&self, position: &Position) -> bool {
+        let at = self
+            .logs
+            .partition_point(|listed| listed.log.block < position.block);
+        let on_chain = self.logs.get(at).is_some_and(|listed| {
+            listed.log.block == position.block && listed.block_hash == position.hash
         });
-        let rest = self.logs.get(start..).unwrap_or_default();
+        // The contracts it read are the first ones named, and the later ones logged nothing yet.
+        on_chain
+            && (0..=self.named.len()).any(|held| {
+                let (read, later) = self.named.split_at(held);
+                contracts(read) == position.contracts
+                    && later
+                        .iter()
+                        .all(|named| named.first_log.is_none_or(|first| first > position.block))
+            })
+    }
+
+    /// The logs after `since` (from the first when `None`), cut at the end of a block once they
+    /// pass `limit` bytes. `tip` is the hash of the last block held.
+    #[must_use]
+    pub fn page(&self, since: Option<Position>, tip: [u8; 32], limit: usize) -> LogPage {
+        let start = since.map_or(0, |since| {
+            self.logs
+                .partition_point(|listed| listed.log.block <= since.block)
+        });
         let mut page = LogPage {
-            through,
+            through: self.through.unwrap_or(0),
             through_hash: tip,
+            position: Position {
+                contracts: contracts(&self.named),
+                ..since.unwrap_or_default()
+            },
             logs: Vec::new(),
         };
-        let whole_from = self.whole_from();
         let mut bytes = 0usize;
-        let mut last: Option<&Arc<Listed>> = None;
-        for listed in rest {
-            if let Some(last) = last.filter(|last| last.log.block != listed.log.block) {
-                if bytes >= limit && last.log.block >= whole_from {
-                    page.through = last.log.block;
-                    page.through_hash = last.block_hash;
-                    break;
-                }
+        for listed in self.logs.get(start..).unwrap_or_default() {
+            if bytes >= limit && listed.log.block != page.position.block {
+                page.through = page.position.block;
+                page.through_hash = page.position.hash;
+                break;
             }
-            bytes += (listed.log.topics.len() * WORD)
+            bytes = bytes
+                .saturating_add(listed.log.topics.len() * WORD)
                 .saturating_add(listed.log.data.len())
                 .saturating_add(WORD);
+            page.position.block = listed.log.block;
+            page.position.hash = listed.block_hash;
             page.logs.push(listed.log.clone());
-            last = Some(listed);
         }
         page
     }

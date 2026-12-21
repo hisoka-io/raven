@@ -19,7 +19,7 @@ use howl_node::follow::{Follower, Step};
 use howl_node::http::{router, Served};
 use howl_node::list::LogList;
 use howl_node::NodeConfig;
-use howl_wire::list::{ListLog, LogPage};
+use howl_wire::list::{ListLog, LogPage, Position};
 use howl_wire::{Answer, Body, Kind};
 use raven_inspire_session::SessionStoreLimits;
 use support::{FakeChain, Http};
@@ -78,38 +78,38 @@ impl Node {
         panic!("never idle: {:?}", steps.last());
     }
 
-    async fn page(&self, since: Option<(u64, [u8; 32])>) -> Answer {
-        self.http.answer(&path(since)).await
+    async fn page(&self, since: Option<Position>) -> LogPage {
+        let Body::Logs(page) = self.http.answer(&path(since)).await.body else {
+            panic!("logs body");
+        };
+        page
     }
 
     /// The whole list, page by page.
     async fn list(&self) -> Vec<ListLog> {
         let (mut since, mut out) = (None, Vec::new());
         loop {
-            let answer = self.page(since).await;
-            let Body::Logs(LogPage {
-                through,
-                through_hash,
-                logs,
-            }) = answer.body
-            else {
-                panic!("logs body");
-            };
-            out.extend(logs);
-            if through == answer.block {
+            let page = self.page(since).await;
+            out.extend(page.logs);
+            if page.through == self.engine.view().block {
                 return out;
             }
-            since = Some((through, through_hash));
+            since = Some(page.position);
         }
     }
 }
 
-fn path(since: Option<(u64, [u8; 32])>) -> String {
+fn path(since: Option<Position>) -> String {
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     since.map_or_else(
         || "/howl/v1/logs".to_owned(),
-        |(block, hash)| {
-            let hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-            format!("/howl/v1/logs?since={block}&hash=0x{hash}")
+        |p| {
+            format!(
+                "/howl/v1/logs?since={}&hash=0x{}&contracts=0x{}",
+                p.block,
+                hex(&p.hash),
+                hex(&p.contracts)
+            )
         },
     )
 }
@@ -159,6 +159,15 @@ fn up_to(run: &Run, block: u64) -> Vec<RawLog> {
     logs
 }
 
+/// The keystore the pool fails over to.
+fn successor(run: &Run) -> [u8; 20] {
+    run.logs
+        .iter()
+        .find(|log| log.topics[0] == TOPIC_KEYSTORE_FAILOVER)
+        .and_then(|log| named_contract(log).expect("well formed"))
+        .expect("a successor")
+}
+
 fn failover_block(run: &Run) -> u64 {
     run.logs
         .iter()
@@ -199,28 +208,33 @@ async fn a_position_reads_on_unless_a_contract_named_since_logged_before_it() {
     let chain = fake(&run, run.config.deployment_block);
     let mut node = Node::open(dir.path(), &run, chain.clone());
     let failover = failover_block(&run);
+    // The successor logged long before the pool failed over to it.
+    let successor = successor(&run);
+    let early = quiet_log(&run, successor, run.config.deployment_block + 60);
+    chain.add_logs(vec![early.clone()]);
+    let logs = [run.logs.clone(), vec![early]].concat();
     let mut positions = Vec::new();
     for head in run.config.deployment_block..=run.head {
         chain.set_head(head);
         node.catch_up().await;
-        let answer = node.page(None).await;
-        let Body::Logs(page) = answer.body else {
-            panic!("logs");
-        };
-        assert_eq!((page.through, answer.block), (head, head));
-        positions.push((page.through, page.through_hash, page.logs));
+        let page = node.page(None).await;
+        assert_eq!(page.through, head);
+        let last = page.logs.last().expect("a log");
+        assert_eq!(page.position.block, last.block);
+        positions.push((head, page.position, page.logs));
     }
+    // Long after every mark of those blocks is gone.
+    chain.set_head(run.head + 600);
+    node.catch_up().await;
     let whole = node.list().await;
     let named: Vec<(u64, u64)> = {
-        let successor = run
-            .logs
+        let naming = logs
             .iter()
             .filter(|log| log.address == run.config.pool)
             .filter_map(|log| Some((named_contract(log).ok()??, log.block_number)));
-        successor
+        naming
             .map(|(address, block)| {
-                let first = run
-                    .logs
+                let first = logs
                     .iter()
                     .filter(|log| log.address == address)
                     .map(|log| log.block_number)
@@ -236,36 +250,49 @@ async fn a_position_reads_on_unless_a_contract_named_since_logged_before_it() {
         "no contract logged before it was named"
     );
     let (mut on, mut again) = (0, 0);
-    for (block, hash, held) in positions {
+    for (head, position, held) in positions {
         let missed = named
             .iter()
-            .any(|(first, named)| *first <= block && block < *named);
-        let (status, body) = node.http.get(&path(Some((block, hash)))).await;
+            .any(|(first, named)| *first <= position.block && head < *named);
+        let (status, body) = node.http.get(&path(Some(position))).await;
         if missed {
-            assert_eq!(status, StatusCode::CONFLICT, "position {block}");
+            assert_eq!(status, StatusCode::CONFLICT, "position {position:?}");
             assert_eq!(Answer::decode(&body).expect("stale").body, Body::Stale);
             again += 1;
         } else {
-            assert_eq!(status, StatusCode::OK, "position {block}");
+            assert_eq!(status, StatusCode::OK, "position {position:?}");
             let Body::Logs(page) = Answer::decode(&body).expect("page").body else {
                 panic!("logs");
             };
-            assert_eq!([held, page.logs].concat(), whole, "position {block}");
+            assert_eq!([held, page.logs].concat(), whole, "position {position:?}");
             on += 1;
         }
     }
     assert!(on > 10 && again > 0, "{on} read on, {again} start again");
 
-    // A hash of another block, a block past the list and one before it.
-    for (block, hash) in [(run.head, [9; 32]), (run.head + 1, [9; 32]), (0, [9; 32])] {
-        let (status, _) = node.http.get(&path(Some((block, hash)))).await;
-        assert_eq!(status, StatusCode::CONFLICT);
+    // Another block's hash, another set of contracts, a block with no log and one past the list.
+    let good = node.page(None).await.position;
+    let other = |change: fn(&mut Position)| {
+        let mut position = good;
+        change(&mut position);
+        path(Some(position))
+    };
+    for path in [
+        other(|p| p.hash[0] ^= 1),
+        other(|p| p.contracts[0] ^= 1),
+        other(|p| p.block += 1),
+        other(|p| p.block = u64::MAX),
+        other(|p| p.block = 0),
+    ] {
+        let (status, _) = node.http.get(&path).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}");
     }
     for query in [
         "since=5",
         "hash=0x00",
         "since=5&hash=0x00",
-        "since=x&hash=y",
+        "since=5&hash=0x00&contracts=0x00",
+        "since=x&hash=y&contracts=z",
     ] {
         let (status, _) = node.http.get(&format!("/howl/v1/logs?{query}")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
@@ -336,10 +363,7 @@ async fn a_reorganisation_cuts_the_list_and_the_contracts_it_named() {
             chain.set_head(head);
             node.catch_up().await;
         }
-        let answer = node.page(None).await;
-        let Body::Logs(tip) = answer.body else {
-            panic!("logs");
-        };
+        let tip = node.page(None).await;
 
         // The fork holds nothing after its start; the logs come back later, one block on.
         chain.fork(from, Vec::new());
@@ -347,10 +371,7 @@ async fn a_reorganisation_cuts_the_list_and_the_contracts_it_named() {
         node.catch_up().await;
         let kept = up_to(&run, from - 1);
         assert_eq!(node.list().await, expected(&run, &kept), "fork at {from}");
-        let (status, _) = node
-            .http
-            .get(&path(Some((tip.through, tip.through_hash))))
-            .await;
+        let (status, _) = node.http.get(&path(Some(tip.position))).await;
         assert_eq!(status, StatusCode::CONFLICT, "a position on the old fork");
 
         let shift = run.head + 2 - from;
@@ -372,6 +393,124 @@ async fn a_reorganisation_cuts_the_list_and_the_contracts_it_named() {
             "fork at {from}, logs again"
         );
     }
+}
+
+/// A keystore log: nothing in the pool's count or roots tells when one is missing.
+fn quiet_log(run: &Run, address: [u8; 20], block: u64) -> RawLog {
+    let like = run
+        .logs
+        .iter()
+        .find(|log| log.address == keystore(run))
+        .expect("a keystore log");
+    RawLog {
+        block_number: block,
+        log_index: 900,
+        address,
+        ..like.clone()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_range_backend_behind_the_tip_loses_no_log_after_a_restart() {
+    let run = Run::live();
+    let note = run
+        .logs
+        .iter()
+        .rfind(|log| sealed_words(log) > 0)
+        .expect("a note")
+        .block_number;
+    for lag in [2, 40] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let quiet = quiet_log(&run, keystore(&run), run.head + 1);
+        let logs = [run.logs.clone(), vec![quiet]].concat();
+        let head = run.head + 2;
+        let chain = fake(&run, head);
+        chain.add_logs(logs.clone());
+        let mut node = Node::open(dir.path(), &run, chain.clone());
+        node.catch_up().await;
+        assert_eq!(node.list().await, expected(&run, &logs));
+        let rows = node.engine.view().leaf_count;
+        drop(node);
+
+        chain.lag_ranges(lag);
+        assert!(lag == 2 || head - lag < note, "no note in the lag");
+        let mut node = Node::open(dir.path(), &run, chain);
+        let steps = node.catch_up().await;
+        assert!(
+            !steps.iter().any(|s| matches!(s, Step::Rewound { .. })),
+            "lag {lag}: the table was thrown away: {steps:?}"
+        );
+        assert_eq!(node.list().await, expected(&run, &logs), "lag {lag}");
+        assert_eq!(node.engine.view().leaf_count, rows);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contract_named_at_the_tip_is_read_through_it() {
+    let run = Run::live();
+    let failover = failover_block(&run);
+    let successor = successor(&run);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chain = fake(&run, failover - 1);
+    let quiet = quiet_log(&run, successor, failover - 1);
+    chain.add_logs(vec![quiet.clone()]);
+    let mut node = Node::open(dir.path(), &run, chain.clone());
+    node.catch_up().await;
+    chain.lag_ranges(2);
+    chain.set_head(failover);
+    node.catch_up().await;
+    let logs = [up_to(&run, failover), vec![quiet]].concat();
+    assert_eq!(node.list().await, expected(&run, &logs));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endpoint_that_was_down_is_read_in_full_ranges_again() {
+    let run = Run::live();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let head = run.head + 2_000;
+    let chain = fake(&run, head);
+    let mut node = Node::open(dir.path(), &run, chain.clone());
+    node.catch_up().await;
+    drop(node);
+
+    let mut node = Node::open(dir.path(), &run, chain.clone());
+    chain.take_range_reads();
+    chain.set_ranges_down(true);
+    for _ in 0..20 {
+        node.follower.step().await.expect_err("down");
+    }
+    assert_eq!(chain.take_range_reads(), 20, "one read a step while down");
+    chain.set_ranges_down(false);
+    node.catch_up().await;
+    // 40-block ranges over the whole chain, and once more for the named contracts.
+    let reads = chain.take_range_reads();
+    assert!(reads < 4 * 2_200 / 40, "{reads} range reads");
+
+    // Refused for its size, a range shrinks and then grows again.
+    drop(node);
+    chain.cap_logs(20);
+    let mut node = Node::open(dir.path(), &run, chain.clone());
+    node.catch_up().await;
+    assert!(chain.refused_reads() > 0);
+    let reads = chain.take_range_reads();
+    assert!(reads < 600, "{reads} range reads");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_below_the_first_block_starts_again() {
+    let run = Run::live();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = run.config.deployment_block;
+    let mut early = Run::live();
+    early.config.deployment_block = 1;
+    let chain = fake(&run, first - 5);
+    let mut node = Node::open(dir.path(), &early, chain.clone());
+    node.catch_up().await;
+    drop(node);
+    chain.set_head(run.head);
+    let mut node = Node::open(dir.path(), &run, chain);
+    node.catch_up().await;
+    assert_eq!(node.list().await, expected(&run, &run.logs));
 }
 
 fn placed(log: &RawLog) -> BlockLog {
@@ -399,17 +538,16 @@ fn pages_end_at_blocks_and_join_into_the_list() {
         let (mut since, mut joined, mut pages) = (None, Vec::new(), 0);
         loop {
             let page = list.page(since, tip, limit);
-            if let Some(last) = page.logs.last() {
-                assert!(last.block <= page.through);
-            }
+            assert_eq!(page.logs.last().expect("a log").block, page.position.block);
             joined.extend(page.logs);
             pages += 1;
             assert_eq!(page.through_hash, [page.through as u8; 32]);
-            assert!(list.continues(page.through, &page.through_hash, &[(run.head, tip)]));
+            assert!(list.continues(&page.position), "cut at {}", page.through);
             if page.through == run.head {
                 break;
             }
-            since = Some(page.through);
+            assert_eq!(page.position.block, page.through);
+            since = Some(page.position);
         }
         assert_eq!(joined, whole, "limit {limit}");
         assert_eq!(

@@ -164,7 +164,7 @@ pub fn publish<C: Chain>(
                 follower.store(),
                 follower.upper(),
                 follower.list(),
-                u64::MAX,
+                follower.store().leaf_count(),
             )?;
         }
         // A refresh that failed is retried with the range it was asked for.

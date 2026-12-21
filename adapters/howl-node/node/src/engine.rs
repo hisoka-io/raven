@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use howl_store::{NoteStore, StoreError, ROWS_PER_SHARD, SHARD_BYTES};
-use howl_wire::list::LogPage;
+use howl_wire::list::{LogPage, Position};
 use howl_wire::tree::{Node, BLOCK_LEAVES};
 use howl_wire::{
     Answer, Body, LeafBlock, P16Batch, PrefixSegment, UpperNodes, CELL_BYTES, LADDER,
@@ -547,8 +547,8 @@ pub struct View {
     pub shards: Vec<Arc<ShardServe>>,
     /// The public list up to `block`; `None` until it has been read back after a start.
     list: Option<Arc<LogList>>,
-    /// Blocks whose hash the table vouches for, `block`'s last.
-    marks: Vec<(u64, [u8; 32])>,
+    /// Hash of `block`.
+    block_hash: [u8; 32],
 }
 
 /// What a read of the public list finds.
@@ -576,16 +576,16 @@ impl View {
         }
     }
 
-    /// The public list after `since`, a block and its hash, or from its start.
+    /// The public list after `since`, or from its start.
     #[must_use]
-    pub fn logs(&self, since: Option<(u64, [u8; 32])>) -> ListRead {
-        let (Some(list), Some((_, tip))) = (&self.list, self.marks.last()) else {
+    pub fn logs(&self, since: Option<Position>) -> ListRead {
+        let Some(list) = &self.list else {
             return ListRead::NotYet;
         };
-        if since.is_some_and(|(block, hash)| !list.continues(block, &hash, &self.marks)) {
+        if since.is_some_and(|since| !list.continues(&since)) {
             return ListRead::Unknown;
         }
-        ListRead::Page(list.page(since.map(|(block, _)| block), *tip, PAGE_BYTES))
+        ListRead::Page(list.page(since, self.block_hash, PAGE_BYTES))
     }
 
     /// Feed rows from `since` to the next segment boundary or the end; `None` past the end.
@@ -861,11 +861,7 @@ impl Engine {
             // Rows and list are served at one block or the list is not served.
             list: (list.through() == resume.final_block && resume.final_block.is_some())
                 .then(|| Arc::clone(list)),
-            marks: store
-                .marks()
-                .iter()
-                .map(|mark| (mark.block, mark.hash))
-                .collect(),
+            block_hash: store.marks().last().map_or([0; 32], |mark| mark.hash),
         }));
         Ok(())
     }

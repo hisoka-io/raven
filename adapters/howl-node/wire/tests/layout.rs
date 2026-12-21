@@ -414,7 +414,7 @@ fn set_2_batch_bytes() {
 
 #[test]
 fn a_page_of_the_log_list_is_its_tables_and_its_logs() {
-    use howl_wire::list::{ListLog, LogPage};
+    use howl_wire::list::{ListLog, LogPage, Position};
     let log = |block, log_index, address: u8, topics: &[u8], data: &[u8], sealed| ListLog {
         block,
         log_index,
@@ -431,10 +431,18 @@ fn a_page_of_the_log_list_is_its_tables_and_its_logs() {
     let page = LogPage {
         through: 9,
         through_hash: [0xee; 32],
+        position: Position {
+            block: 7,
+            hash: [0xcc; 32],
+            contracts: [0xdd; 8],
+        },
         logs,
     };
     let mut tail = vec![0, 0, 0, 0, 0, 0, 0, 9];
     tail.extend([0xee; 32]);
+    tail.extend([0, 0, 0, 0, 0, 0, 0, 7]);
+    tail.extend([0xcc; 32]);
+    tail.extend([0xdd; 8]);
     tail.extend([0, 2]);
     tail.extend([0xa1; 20]);
     tail.extend([0xa2; 20]);

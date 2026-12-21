@@ -44,7 +44,8 @@
 //! the contracts the pool names. When a read names a new contract, that contract's logs are read
 //! from the first block on before anything of the read is applied. The table is durable and the list
 //! is not, so after a start the list is read again up to the table's last block, and its leaves must
-//! be the table's; until then the node follows nothing new and serves no list.
+//! be the table's; until then the node follows nothing new and serves no list. Both reads take
+//! ranges only up to the walk depth below the head and the blocks after that one by one, by hash.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
@@ -203,8 +204,10 @@ pub struct Follower<C> {
     config: IndexerConfig,
     upper: Vec<Node>,
     list: Arc<LogList>,
-    /// Blocks one read for the list alone asks for, halved when refused.
+    /// Blocks one range read for the list alone asks for: halved when refused, doubled when not.
     list_range: u64,
+    /// Whether the last list read back did not give the table's leaves.
+    list_refused: bool,
     max_range: u64,
     range: u64,
     walk_blocks: u64,
@@ -261,6 +264,7 @@ impl<C: Chain> Follower<C> {
             upper,
             list: Arc::new(LogList::new(config.pool, keystore, config.deployment_block)),
             list_range: max_range,
+            list_refused: false,
             max_range,
             // The density of leaves is unknown until a read: start at one block and double.
             range: 1,
@@ -312,8 +316,8 @@ impl<C: Chain> Follower<C> {
         if let Some(step) = self.reorganised().await? {
             return Ok(step);
         }
-        if let Some(target) = self.store.resume_point().final_block {
-            if self.list.through() != Some(target) {
+        if let Some(target) = self.store.marks().last().copied() {
+            if self.list.through() != Some(target.block) {
                 return self.relist(target).await;
             }
         }
@@ -350,7 +354,10 @@ impl<C: Chain> Follower<C> {
             return Ok(Step::Moved);
         };
         let mut listed = span.logs;
-        let earlier = self.read_named(&listed, span.to).await?;
+        let earlier = match self.read_named(&listed, span.to, hash, head).await? {
+            Ok(earlier) => earlier,
+            Err(step) => return Ok(step),
+        };
         if !earlier.is_empty() {
             // Read after the span's own checks: still that chain, and on the blocks it knows.
             let known: BTreeMap<u64, [u8; 32]> = span.hashes.iter().copied().collect();
@@ -589,64 +596,107 @@ impl<C: Chain> Follower<C> {
     }
 
     /// Every log of the contracts `logs` name for the first time, from the first block through
-    /// `to`.
+    /// `to`, whose hash is `hash`.
     async fn read_named(
         &mut self,
         logs: &[BlockLog],
         to: u64,
-    ) -> Result<Vec<BlockLog>, FollowError> {
+        hash: [u8; 32],
+        head: u64,
+    ) -> Result<Result<Vec<BlockLog>, Step>, FollowError> {
         let named = self.list.newly_named(logs)?;
         let mut out = Vec::new();
-        if named.is_empty() {
-            return Ok(out);
-        }
         let mut from = self.list.first_block();
-        while from <= to {
-            let (last, read) = self.read_listed(&named, from, to).await?;
-            out.extend(read);
-            from = last.saturating_add(1);
+        while !named.is_empty() && from <= to {
+            match self.read_listed(&named, from, to, hash, head).await? {
+                Ok((last, read)) => {
+                    out.extend(read);
+                    from = last.saturating_add(1);
+                }
+                Err(step) => return Ok(Err(step)),
+            }
         }
-        Ok(out)
+        Ok(Ok(out))
     }
 
-    /// Logs of `addresses` from `from` on, as far towards `to` as one read the endpoint takes
-    /// reaches, and the last block read.
+    /// Logs of `addresses` from block `from` on, and the last block read: one range that ends the
+    /// walk depth below `head` or deeper, or else every block through `to` by its hash, linked back
+    /// from `hash`, which is `to`'s.
     async fn read_listed(
         &mut self,
         addresses: &[[u8; 20]],
         from: u64,
         to: u64,
-    ) -> Result<(u64, Vec<BlockLog>), FollowError> {
-        loop {
-            let last = to.min(from.saturating_add(self.list_range - 1));
-            match self.chain.logs(addresses, from, last).await {
-                Ok(mut logs) => {
-                    logs.retain(|logged| (from..=last).contains(&logged.log.block_number));
-                    return Ok((last, logs));
+        hash: [u8; 32],
+        head: u64,
+    ) -> Result<Result<(u64, Vec<BlockLog>), Step>, FollowError> {
+        let deep = to.min(head.saturating_sub(self.walk_blocks));
+        if from <= deep {
+            loop {
+                let last = deep.min(from.saturating_add(self.list_range - 1));
+                match self.chain.logs(addresses, from, last).await {
+                    Ok(mut logs) => {
+                        logs.retain(|logged| (from..=last).contains(&logged.log.block_number));
+                        self.list_range = self.list_range.saturating_mul(2).min(self.max_range);
+                        return Ok(Ok((last, logs)));
+                    }
+                    // An endpoint that is down or throttling refuses every size.
+                    Err(e) if last == from || !e.may_fit_smaller() => return Err(e.into()),
+                    Err(_) => self.list_range = (last - from).div_ceil(2),
                 }
-                Err(e) if last == from => return Err(e.into()),
-                Err(_) => self.list_range = (last - from).div_ceil(2),
             }
         }
+        let mut out = Vec::new();
+        let mut expected = hash;
+        for number in (from..=to).rev() {
+            let header = self.chain.header(number).await?;
+            let Some(header) = header.filter(|header| header.hash == expected) else {
+                return Ok(Err(Step::Moved));
+            };
+            let read = self.chain.block_logs(addresses, header.hash).await?;
+            let placed = read.iter().all(|logged| {
+                logged.log.block_number == number && logged.block_hash == header.hash
+            });
+            if !placed {
+                return Ok(Err(Step::Moved));
+            }
+            out.extend(read);
+            expected = header.parent;
+        }
+        Ok(Ok((to, out)))
     }
 
     /// Read the list on towards block `target`, the table's last, and check it there.
-    async fn relist(&mut self, target: u64) -> Result<Step, FollowError> {
-        if self.list.next_block() <= target {
-            let from = self.list.next_block();
-            let (block, mut logs) = self
-                .read_listed(&self.list.addresses(), from, target)
-                .await?;
-            logs.extend(self.read_named(&logs, block).await?);
-            if block < target {
-                Arc::make_mut(&mut self.list).extend(block, &logs)?;
-                return Ok(Step::Listed { block, done: false });
-            }
-            // The table's last block was the chain's before the logs were read, and is after.
-            if let Some(step) = self.reorganised().await? {
-                return Ok(step);
-            }
-            Arc::make_mut(&mut self.list).extend(block, &logs)?;
+    async fn relist(&mut self, target: Mark) -> Result<Step, FollowError> {
+        let from = self.list.next_block();
+        if from > target.block {
+            // The table ends before the first block this node is told to read.
+            return self.back_to(None);
+        }
+        let head = self.chain.head().await?;
+        let addresses = self.list.addresses();
+        let read = self
+            .read_listed(&addresses, from, target.block, target.hash, head)
+            .await?;
+        let (block, mut logs) = match read {
+            Ok(read) => read,
+            Err(step) => return Ok(step),
+        };
+        // The contracts a range names are read through the table's end at once, by its hash there.
+        match self
+            .read_named(&logs, target.block, target.hash, head)
+            .await?
+        {
+            Ok(named) => logs.extend(
+                named
+                    .into_iter()
+                    .filter(|logged| logged.log.block_number <= block),
+            ),
+            Err(step) => return Ok(step),
+        }
+        Arc::make_mut(&mut self.list).extend(block, &logs)?;
+        if block < target.block {
+            return Ok(Step::Listed { block, done: false });
         }
         let table = (0..self.store.leaf_count().div_ceil(BLOCK_LEAVES))
             .flat_map(|block| {
@@ -657,14 +707,19 @@ impl<C: Chain> Follower<C> {
                 )
             })
             .collect::<Vec<_>>();
-        if !table.iter().eq(self.list.leaves()) {
+        if table.iter().eq(self.list.leaves()) {
+            self.list_refused = false;
+            return Ok(Step::Listed { block, done: true });
+        }
+        // Once may be a read that dropped a log; twice is the table disagreeing with the chain.
+        if std::mem::replace(&mut self.list_refused, true) {
             tracing::warn!("the chain's logs do not give the table's leaves; indexing again");
+            self.list_refused = false;
             return self.back_to(None);
         }
-        Ok(Step::Listed {
-            block: target,
-            done: true,
-        })
+        tracing::warn!("the list read back does not give the table's leaves; reading it again");
+        Arc::make_mut(&mut self.list).rewind(None);
+        Ok(Step::Moved)
     }
 
     /// The pool's count at block `number`, whose hash is `hash`. A pool without code there has

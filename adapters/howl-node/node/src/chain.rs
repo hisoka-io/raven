@@ -42,6 +42,21 @@ pub enum ChainError {
     NoCode,
 }
 
+impl ChainError {
+    /// Whether the same read over fewer blocks may succeed: the endpoint answered that it will not
+    /// serve this one, or did not finish it in time.
+    #[must_use]
+    pub fn may_fit_smaller(&self) -> bool {
+        match self {
+            Self::Rpc { .. } | Self::TooLarge { .. } => true,
+            Self::Transport(kind) => kind == TIMED_OUT,
+            Self::Malformed { .. } | Self::NoCode => false,
+        }
+    }
+}
+
+const TIMED_OUT: &str = "timed out";
+
 /// A block's hash and its parent's: a run of headers that link proves one chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
@@ -334,7 +349,7 @@ impl RpcChain {
 
 fn transport_kind(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() {
-        "timed out"
+        TIMED_OUT
     } else if error.is_connect() {
         "could not connect"
     } else if error.is_body() || error.is_decode() {

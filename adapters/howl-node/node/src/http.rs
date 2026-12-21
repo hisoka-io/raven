@@ -7,7 +7,7 @@
 //! | `GET /howl/v1/block/{b}` | the leaves of block `b` present at the answer's leaf count |
 //! | `GET /howl/v1/upper?since=K` | level-10 nodes of full blocks from `K` |
 //! | `GET /howl/v1/sync?since=N&upper=K&held=H` | the feed from `N`, the upper nodes from `K` and the newest block's leaves from `H` |
-//! | `GET /howl/v1/logs?since=B&hash=H` | the public list after block `B`, whose hash is `H`; from its start without them |
+//! | `GET /howl/v1/logs?since=B&hash=H&contracts=C` | the public list after the position a page gave; from its start without one |
 //! | `POST /howl/v1/session` | seat a packing key; returns a handle |
 //! | `POST /howl/v1/notes` | answer a padded batch, by handle or with the key inline |
 //! | `GET /howl/v1/health` | plain text: the leaf count, block and shards served; `200` while the node runs |
@@ -33,6 +33,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use howl_wire::list::Position;
 use howl_wire::{
     Body, Notes, Params, RequestPrefix, Session, CELL_BYTES, LADDER_CAP, QUERY_BYTES_LIMIT,
     REQUEST_PREFIX_BYTES, ROWS_PER_SHARD,
@@ -442,17 +443,25 @@ async fn logs(
     State(served): State<Arc<Served>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let since = match (query.contains_key("since"), query.get("hash")) {
-        (false, None) => None,
-        (true, Some(hash)) => {
-            let hash = unhex(hash).and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
-            match (number(&query, "since"), hash) {
-                (Ok(block), Some(hash)) => Some((block, hash)),
-                (Err(bad), _) => return bad.into_response(),
-                (_, None) => return bad("hash is not 32 bytes".to_owned()).into_response(),
+    let since = match (query.get("hash"), query.get("contracts")) {
+        (None, None) if !query.contains_key("since") => None,
+        (Some(hash), Some(contracts)) if query.contains_key("since") => {
+            let fixed = |text: &str| unhex(text).and_then(|bytes| bytes.try_into().ok());
+            let block = match number(&query, "since") {
+                Ok(block) => block,
+                Err(bad) => return bad.into_response(),
+            };
+            let contracts = unhex(contracts).and_then(|bytes| bytes.try_into().ok());
+            match (fixed(hash), contracts) {
+                (Some(hash), Some(contracts)) => Some(Position {
+                    block,
+                    hash,
+                    contracts,
+                }),
+                _ => return bad("hash is 32 bytes and contracts 8".to_owned()).into_response(),
             }
         }
-        _ => return bad("since and hash go together".to_owned()).into_response(),
+        _ => return bad("since, hash and contracts go together".to_owned()).into_response(),
     };
     let view = served.engine.view();
     match view.logs(since) {

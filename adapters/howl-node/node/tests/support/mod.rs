@@ -138,6 +138,12 @@ struct Inner {
     code_from: u64,
     /// Count reads answered.
     count_reads: usize,
+    /// Range reads are answered by a backend this many blocks behind the head.
+    range_lag: u64,
+    /// Whether every range read is refused as by an endpoint that is down.
+    ranges_down: bool,
+    /// Range reads asked for.
+    range_reads: usize,
 }
 
 impl Inner {
@@ -174,6 +180,9 @@ impl FakeChain {
             refused_reads: 0,
             code_from: 0,
             count_reads: 0,
+            range_lag: 0,
+            ranges_down: false,
+            range_reads: 0,
         })))
     }
 
@@ -185,6 +194,21 @@ impl FakeChain {
     /// Logs reads refused by the cap.
     pub fn refused_reads(&self) -> usize {
         self.0.lock().expect("lock").refused_reads
+    }
+
+    /// Answer range reads from a backend `blocks` behind the head, which says nothing of it.
+    pub fn lag_ranges(&self, blocks: u64) {
+        self.0.lock().expect("lock").range_lag = blocks;
+    }
+
+    /// Refuse every range read as an endpoint that is down does, or stop doing so.
+    pub fn set_ranges_down(&self, down: bool) {
+        self.0.lock().expect("lock").ranges_down = down;
+    }
+
+    /// Range reads asked for since the last call.
+    pub fn take_range_reads(&self) -> usize {
+        std::mem::take(&mut self.0.lock().expect("lock").range_reads)
     }
 
     /// The pool has no code below `block`.
@@ -307,6 +331,48 @@ impl FakeChain {
     }
 }
 
+impl FakeChain {
+    fn read(
+        &self,
+        addresses: &[[u8; 20]],
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<BlockLog>, ChainError> {
+        let mut inner = self.0.lock().expect("lock");
+        let to = to.min(inner.head);
+        let fork = inner.logs_from_fork.take();
+        let other = inner.forks.len() as u32 + 1_000;
+        let (cut, extra) = fork.unwrap_or((u64::MAX, Vec::new()));
+        let place = |log: &RawLog| BlockLog {
+            log: log.clone(),
+            block_hash: if log.block_number >= cut {
+                Self::hash_on(other, log.block_number)
+            } else {
+                Self::answered(&inner, log.block_number)
+            },
+        };
+        let read: Vec<BlockLog> = inner
+            .logs
+            .iter()
+            .filter(|log| log.block_number < cut)
+            .chain(&extra)
+            .filter(|log| (from..=to).contains(&log.block_number))
+            .filter(|log| addresses.contains(&log.address))
+            .map(place)
+            .collect();
+        if let Some(cap) = inner.logs_cap.filter(|cap| read.len() > *cap) {
+            inner.refused_reads += 1;
+            return Err(ChainError::Rpc {
+                method: "eth_getLogs",
+                message: format!("query returned more than {cap} results"),
+            });
+        }
+        let leaves = read.iter().filter(|l| is_leaf(&l.log)).count();
+        inner.largest_read = inner.largest_read.max(leaves);
+        Ok(read)
+    }
+}
+
 impl Chain for FakeChain {
     async fn head(&self) -> Result<u64, ChainError> {
         let pending = self.0.lock().expect("lock").on_head.take();
@@ -366,7 +432,7 @@ impl Chain for FakeChain {
             (0..=inner.head).find(|n| Self::answered(&inner, *n) == block)
         };
         match number {
-            Some(number) => self.logs(addresses, number, number).await,
+            Some(number) => self.read(addresses, number, number),
             None => Err(ChainError::Rpc {
                 method: "eth_getLogs",
                 message: "unknown block".to_owned(),
@@ -380,38 +446,15 @@ impl Chain for FakeChain {
         from: u64,
         to: u64,
     ) -> Result<Vec<BlockLog>, ChainError> {
-        let mut inner = self.0.lock().expect("lock");
-        let to = to.min(inner.head);
-        let fork = inner.logs_from_fork.take();
-        let other = inner.forks.len() as u32 + 1_000;
-        let (cut, extra) = fork.unwrap_or((u64::MAX, Vec::new()));
-        let place = |log: &RawLog| BlockLog {
-            log: log.clone(),
-            block_hash: if log.block_number >= cut {
-                Self::hash_on(other, log.block_number)
-            } else {
-                Self::answered(&inner, log.block_number)
-            },
+        let indexed = {
+            let mut inner = self.0.lock().expect("lock");
+            inner.range_reads += 1;
+            if inner.ranges_down {
+                return Err(ChainError::Transport("could not connect".to_owned()));
+            }
+            inner.head.saturating_sub(inner.range_lag)
         };
-        let read: Vec<BlockLog> = inner
-            .logs
-            .iter()
-            .filter(|log| log.block_number < cut)
-            .chain(&extra)
-            .filter(|log| (from..=to).contains(&log.block_number))
-            .filter(|log| addresses.contains(&log.address))
-            .map(place)
-            .collect();
-        if let Some(cap) = inner.logs_cap.filter(|cap| read.len() > *cap) {
-            inner.refused_reads += 1;
-            return Err(ChainError::Rpc {
-                method: "eth_getLogs",
-                message: format!("query returned more than {cap} results"),
-            });
-        }
-        let leaves = read.iter().filter(|l| is_leaf(&l.log)).count();
-        inner.largest_read = inner.largest_read.max(leaves);
-        Ok(read)
+        self.read(addresses, from, to.min(indexed))
     }
 
     async fn leaf_count(&self, block: [u8; 32]) -> Result<Option<u64>, ChainError> {

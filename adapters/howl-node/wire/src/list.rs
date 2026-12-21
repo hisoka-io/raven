@@ -1,7 +1,8 @@
 //! The public list of a pool's logs, as [`crate::Body::Logs`] carries it.
 //!
-//! A page is `through u64 | through_hash [32] | address_count u16 | addresses | signature_count u16
-//! | signatures | log_count u32 | logs`. Each log is `block u64 | log_index u32 | address u16 |
+//! A page is `through u64 | through_hash [32] | position | address_count u16 | addresses |
+//! signature_count u16 | signatures | log_count u32 | logs`, and a position is `block u64 |
+//! block_hash [32] | contracts [8]`. Each log is `block u64 | log_index u32 | address u16 |
 //! signature u16 | topic_count u8 | sealed u8 | data_len u32 | topics | data`, where `address` and
 //! `signature` index the two tables, `topics` are the ones after the signature and a log without
 //! any topic names signature `0xffff`.
@@ -30,14 +31,27 @@ pub struct ListLog {
     pub sealed: u8,
 }
 
+/// How much of the list a caller holds: every log up to a block, of the contracts the pool had
+/// named when it read them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Position {
+    /// Block of the last log held; zero before any.
+    pub block: u64,
+    /// That block's hash.
+    pub hash: [u8; 32],
+    /// Which contracts the logs held are of, as the node names that set.
+    pub contracts: [u8; 8],
+}
+
 /// Consecutive logs of the list, from the caller's position to `through`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogPage {
-    /// The last block the page covers. Below the header's block when the list goes on: the next
-    /// page starts after it.
+    /// The last block the page covers. Below the header's block when the list goes on.
     pub through: u64,
-    /// Hash of block `through`: with it, the position the next read starts from.
+    /// Hash of block `through`.
     pub through_hash: [u8; 32],
+    /// Where a caller that adds this page to what it holds reads on from, now or much later.
+    pub position: Position,
     /// The logs, in chain order.
     pub logs: Vec<ListLog>,
 }
@@ -70,6 +84,9 @@ impl LogPage {
             .collect();
         w.u64(self.through);
         w.bytes(&self.through_hash);
+        w.u64(self.position.block);
+        w.bytes(&self.position.hash);
+        w.bytes(&self.position.contracts);
         w.u16(u16::try_from(addresses.len()).unwrap_or(u16::MAX));
         for address in &addresses {
             w.bytes(address);
@@ -97,6 +114,11 @@ impl LogPage {
     pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self, WireError> {
         let through = r.u64()?;
         let through_hash = r.array()?;
+        let position = Position {
+            block: r.u64()?,
+            hash: r.array()?,
+            contracts: r.array()?,
+        };
         let addresses = (0..r.u16()?)
             .map(|_| r.array())
             .collect::<Result<Vec<[u8; 20]>, _>>()?;
@@ -149,6 +171,7 @@ impl LogPage {
         Ok(Self {
             through,
             through_hash,
+            position,
             logs,
         })
     }
