@@ -91,7 +91,8 @@ docker run -d --name "$holder" --network none --no-healthcheck --entrypoint slee
 case $kind in
   howl-node)
     env=(-e HOWL_NODE_RPC_URL=http://127.0.0.1:9 -e HOWL_CHAIN_ID=421614
-      -e HOWL_POOL=0x6DABb5682A62b3827eE7e0E02F1DACE896AD457a -e HOWL_DEPLOYMENT_BLOCK=312414608)
+      -e HOWL_POOL=0x6DABb5682A62b3827eE7e0E02F1DACE896AD457a
+      -e HOWL_KEYSTORE=0x00000000000000000000000000000000000000b0 -e HOWL_DEPLOYMENT_BLOCK=312414608)
     ;;
   railgun-node)
     pid=$(docker inspect -f '{{.State.Pid}}' "$holder")
