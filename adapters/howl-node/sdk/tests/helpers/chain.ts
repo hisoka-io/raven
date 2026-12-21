@@ -45,6 +45,9 @@ export class LocalChain {
   private constructor(vector: Vector, port: number) {
     this.#vector = vector;
     this.#rpcUrl = `http://127.0.0.1:${port}`;
+    // A test run that is stopped takes its chain and node with it.
+    process.once("exit", () => this.#processes.forEach((child) => child.kill("SIGKILL")));
+    for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => process.exit(1));
     this.#run("anvil", ["--port", String(port), "--gas-limit", "1000000000", "--silent"]);
   }
 

@@ -158,6 +158,7 @@ export class FakeNode {
         .uint(4, shown.length / 2 - 1);
       for (const t of l.topics.slice(1)) w.hex(t);
       w.hex(shown);
+      if (sealed > 0) w.bytes(createHash("sha256").update(l.data.slice(-64 * sealed), "hex").digest().subarray(0, 16));
     }
     return { status: 200, body: w.done() };
   }

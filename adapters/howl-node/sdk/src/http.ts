@@ -40,6 +40,22 @@ export function pause(ms: number, stop: AbortSignal): Promise<void> {
   });
 }
 
+/** `run` under a signal that aborts with `stop`, or with `why()` once `ms` have passed. */
+export async function within<T>(
+  ms: number,
+  why: () => HowlError,
+  stop: AbortSignal,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const late = new AbortController();
+  const timer = setTimeout(() => late.abort(why()), ms);
+  try {
+    return await run(AbortSignal.any([stop, late.signal]));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * One exchange, over within `ms` whether or not `fetch` heeds its signal. Of the errors it throws,
  * only a lost connection's has a `cause`.
@@ -70,6 +86,8 @@ export async function exchange(
     const doFetch = http.fetch;
     const request = doFetch(http.url + path, {
       signal: controller.signal,
+      // The request is for this node; where else it would go is not the node's to say.
+      redirect: "error",
       ...(body === undefined
         ? {}
         : { method: "POST", body: new Uint8Array(body), headers: { "content-type": "application/octet-stream" } }),
@@ -84,12 +102,16 @@ export async function exchange(
   } finally {
     clearTimeout(timer);
     stop.removeEventListener("abort", onStop);
-    http.onExchange?.({
-      route: path.split("?", 1)[0]!,
-      bytesUp: body?.length ?? 0,
-      bytesDown,
-      ms: performance.now() - started,
-      status,
-    });
+    try {
+      http.onExchange?.({
+        route: path.split("?", 1)[0]!,
+        bytesUp: body?.length ?? 0,
+        bytesDown,
+        ms: performance.now() - started,
+        status,
+      });
+    } catch {
+      // A fault in the caller's display is no reason to give up on the node.
+    }
   }
 }

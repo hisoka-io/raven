@@ -59,5 +59,5 @@ export function toyWallet(chain: readonly number[][], minBlock = 0) {
 export const recordedNode = (): FakeNode => new FakeNode(POOL, chainLogs(recorded), recorded.head);
 
 export function sourceOver(node: FakeNode, options: Partial<RavenHistoryOptions> = {}) {
-  return new RavenHistorySource<Toy, ToyRestore>({ url: NODE_URL, wasm: fakeWasm, fetch: node.fetch, ...options });
+  return new RavenHistorySource({ url: NODE_URL, wasm: fakeWasm, fetch: node.fetch, ...options });
 }

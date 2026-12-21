@@ -35,7 +35,7 @@ describe.skipIf(NODE_BIN === "")("against a running node", () => {
     const seen: Exchange[] = [];
     const sources = urls.flatMap((url) =>
       (["session", "inline"] as const).map(
-        (keyMode) => new RavenHistorySource<readonly (typeof raw)[number][], { heldApart: { leafIndex: bigint; reason: string }[] }>({ url, wasm, keyMode, onExchange: (e) => seen.push(e) }),
+        (keyMode) => new RavenHistorySource({ url, wasm, keyMode, onExchange: (e) => seen.push(e) }),
       ),
     );
     const upTo = (block: number) => raw.filter((l) => l.blockNumber <= block);

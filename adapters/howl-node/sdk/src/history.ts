@@ -1,6 +1,6 @@
 import { HowlError, protocol } from "./errors.js";
-import { exchange, pause, type Answer, type Exchange, type HttpOptions } from "./http.js";
-import { append, decodePage, logSource, noteAt, openRow, type LogList, type LogSource, type OpenedRow } from "./list.js";
+import { exchange, pause, within, type Answer, type Exchange, type HttpOptions } from "./http.js";
+import { append, decodePage, holds, logSource, noteAt, openRow, type ListedNote, type LogList, type LogSource, type OpenedRow } from "./list.js";
 import type { HowlClientHandle, HowlWasm, HowlWebWasm } from "./wasm.js";
 
 const LOGS = "/howl/v1/logs";
@@ -9,6 +9,8 @@ const SESSION = "/howl/v1/session";
 const NOTES = "/howl/v1/notes";
 const CELL_BYTES = 256;
 const LADDER_CAP = 16;
+/** Rows every private read asks for at least. */
+const MIN_ROWS = 4;
 const MIN_RETRY_MS = 100;
 const MAX_RESTARTS = 3;
 const SEAT_RETRY_MS = 60_000;
@@ -33,6 +35,8 @@ export interface Waits {
   readonly behindMs?: number;
   /** Between two looks at a node that trails. Default 1 s. */
   readonly pollMs?: number;
+  /** For everything one `read` asks the node. Default 55 s. */
+  readonly totalMs?: number;
 }
 
 export interface RavenHistoryOptions {
@@ -58,15 +62,18 @@ export interface RavenHistoryOptions {
 
 /**
  * The pool's history from a Raven node: its public list of logs, and the private rows that the
- * wallet's own restore names. Reads run one at a time, in call order.
+ * wallet's own restore names. Reads run one at a time, in call order. A `HistorySource` for any
+ * wallet's history and restored account.
  */
-export class RavenHistorySource<H, R extends Restored> implements HistorySource<H, R> {
+export class RavenHistorySource {
   readonly #http: HttpOptions;
   readonly #options: RavenHistoryOptions;
   readonly #waits: Required<Waits>;
   readonly #rows: Map<number, OpenedRow>;
-  /** Slots of batches not answered yet: asked again, a batch names the same rows. */
-  readonly #plans = new Map<string, { targets: Uint32Array; slots: Uint32Array }>();
+  /** Batches not answered yet, by the rows wanted: asked again, a batch names the same rows. */
+  readonly #plans = new Map<string, { notes: readonly ListedNote[]; targets: Uint32Array; slots: Uint32Array }>();
+  /** Notes in the list when a private read last ran. */
+  #readAt = 0;
   #loaded: Promise<unknown> | null = null;
   #list: LogList | null = null;
   #params: Uint8Array | null = null;
@@ -82,19 +89,22 @@ export class RavenHistorySource<H, R extends Restored> implements HistorySource<
       fetch: options.fetch ?? globalThis.fetch,
       onExchange: options.onExchange,
     };
+    const { answerMs, busyMs, behindMs, pollMs, totalMs } = options.waits ?? {};
     this.#waits = {
-      answerMs: options.fetch === undefined ? 5_000 : 25_000,
-      busyMs: 10_000,
-      behindMs: 30_000,
-      pollMs: 1_000,
-      ...options.waits,
+      answerMs: answerMs ?? (options.fetch === undefined ? 5_000 : 25_000),
+      busyMs: busyMs ?? 10_000,
+      behindMs: behindMs ?? 30_000,
+      pollMs: pollMs ?? 1_000,
+      totalMs: totalMs ?? 55_000,
     };
     this.#rows = new Map(options.openedRows?.map((row) => [row.leafIndex, row]));
   }
 
-  read(ask: Ask<H, R>): Promise<Served<H, R>> {
+  read<H, R extends Restored>(ask: Ask<H, R>): Promise<Served<H, R>> {
     const stop = this.#stop.signal;
-    return this.#inTurn(() => this.#read(ask, stop));
+    const { totalMs } = this.#waits;
+    const why = () => new HowlError("Network", `the node was not done after ${totalMs / 1_000} s`);
+    return this.#inTurn(() => within(totalMs, why, stop, (signal) => this.#read(ask, signal)));
   }
 
   /** The rows opened so far, for the wallet to keep: they name its notes, so store them as it stores those. */
@@ -121,10 +131,10 @@ export class RavenHistorySource<H, R extends Restored> implements HistorySource<
     this.#params = null;
   }
 
-  async #read(ask: Ask<H, R>, stop: AbortSignal): Promise<Served<H, R>> {
+  async #read<H, R extends Restored>(ask: Ask<H, R>, stop: AbortSignal): Promise<Served<H, R>> {
     try {
       const list = await this.#listAt(ask.minBlock, stop);
-      this.#dropRowsOffList(list);
+      await this.#dropRowsOffList(list);
       for (;;) {
         const history = await ask.build(logSource(list, this.#rows), list.through);
         const restored = await ask.restore(history);
@@ -132,8 +142,10 @@ export class RavenHistorySource<H, R extends Restored> implements HistorySource<
         for (const { leafIndex, reason } of restored.heldApart) {
           if (reason === "DOES_NOT_OPEN" && !this.#rows.has(Number(leafIndex))) wanted.add(Number(leafIndex));
         }
+        // Every wallet reads when the list grew, one it brought nothing to as well.
+        const grew = list.notes.length > 0 && this.#readAt !== list.notes.length;
+        if (wanted.size > 0 || grew) await this.#openRows([...wanted], list, stop);
         if (wanted.size === 0) return { history, restored, block: list.through };
-        await this.#openRows([...wanted], list, stop);
       }
     } catch (e) {
       // What the node said may be what was wrong, so the next read asks for all of it again.
@@ -145,24 +157,24 @@ export class RavenHistorySource<H, R extends Restored> implements HistorySource<
     }
   }
 
-  /** A row stays only while the list holds the leaf it was read for. */
-  #dropRowsOffList(list: LogList): void {
+  /** A row stays only while it holds the words the list names for its leaf. */
+  async #dropRowsOffList(list: LogList): Promise<void> {
     for (const [leafIndex, row] of this.#rows) {
-      const note = noteAt(list, leafIndex);
-      if (note?.leaf !== row.leaf || row.words.length !== 2 + 64 * note.sealed) this.#rows.delete(leafIndex);
+      if (!(await holds(row, noteAt(list, leafIndex)))) this.#rows.delete(leafIndex);
     }
   }
 
   async #listAt(minBlock: number, stop: AbortSignal): Promise<LogList> {
     let list = await this.#newestList(stop);
-    const until = performance.now() + this.#waits.behindMs;
-    while (list.through < minBlock) {
-      const left = until - performance.now();
-      if (left <= 0) throw new HowlError("Behind", `the node is at block ${list.through}, before block ${minBlock}`);
-      await pause(Math.min(left, this.#waits.pollMs), stop);
-      list = await this.#newestList(stop);
-    }
-    return list;
+    if (list.through >= minBlock) return list;
+    const why = () => new HowlError("Behind", `the node is at block ${list.through}, before block ${minBlock}`);
+    return within(this.#waits.behindMs, why, stop, async (signal) => {
+      while (list.through < minBlock) {
+        await pause(this.#waits.pollMs, signal);
+        list = await this.#newestList(signal);
+      }
+      return list;
+    });
   }
 
   async #newestList(stop: AbortSignal): Promise<LogList> {
@@ -182,38 +194,45 @@ export class RavenHistorySource<H, R extends Restored> implements HistorySource<
     }
   }
 
-  /** Reads the rows at `leafIndices` and keeps each once it matches the list. */
+  /** Reads the rows at `leafIndices`, others beside them, and keeps each of its own once it matches the list. */
   async #openRows(leafIndices: readonly number[], list: LogList, stop: AbortSignal): Promise<void> {
-    const notes = leafIndices.map((leafIndex) => {
+    const wanted = leafIndices.map((leafIndex) => {
       const note = noteAt(list, leafIndex);
       if (note === undefined) throw new HowlError("Protocol", "the restore named a note the list does not hold");
       return note;
     });
-    for (let from = 0; from < notes.length; from += LADDER_CAP) {
-      const batch = notes.slice(from, from + LADDER_CAP);
-      const cells = await this.#readBatch(
-        batch.map((note) => note.leafIndex),
-        list.notes.length + 1,
-        stop,
+    for (let from = 0; from === 0 || from < wanted.length; from += LADDER_CAP) {
+      const batch = wanted.slice(from, from + LADDER_CAP);
+      const { notes, cells } = await this.#readBatch(batch, list, stop);
+      const rows = await Promise.all(
+        notes.map((note, i) => openRow(cells.subarray(i * CELL_BYTES, (i + 1) * CELL_BYTES), note)),
       );
-      const rows = batch.map((note, i) => openRow(cells.subarray(i * CELL_BYTES, (i + 1) * CELL_BYTES), note));
-      for (const row of rows) this.#rows.set(row.leafIndex, row);
+      for (const row of rows.slice(0, batch.length)) this.#rows.set(row.leafIndex, row);
     }
+    this.#readAt = list.notes.length;
   }
 
-  async #readBatch(positions: readonly number[], leafCount: number, stop: AbortSignal): Promise<Uint8Array> {
-    const key = positions.join();
+  /** The cells of `wanted`, and after them of notes picked at random up to the least a read asks for. */
+  async #readBatch(
+    wanted: readonly ListedNote[],
+    list: LogList,
+    stop: AbortSignal,
+  ): Promise<{ notes: readonly ListedNote[]; cells: Uint8Array }> {
+    const key = wanted.map((note) => note.leafIndex).join();
+    const leafCount = list.notes.length + 1;
     for (let renewed = false; ; renewed = true) {
       const client = await this.#client(stop);
       try {
-        const plan = this.#plans.get(key);
+        const held = this.#plans.get(key);
+        const plan = held?.targets.every((target) => target < leafCount) ? held : undefined;
+        const notes = plan?.notes.map((note) => noteAt(list, note.leafIndex)!) ?? withOthers(wanted, list);
         const batch = protocol("batch", () =>
-          plan?.targets.every((target) => target < leafCount)
-            ? client.buildBatchAt(plan.targets, plan.slots, leafCount)
-            : client.buildBatch(Uint32Array.from(positions), leafCount),
+          plan === undefined
+            ? client.buildBatch(Uint32Array.from(notes, (note) => note.leafIndex), leafCount)
+            : client.buildBatchAt(plan.targets, plan.slots, leafCount),
         );
         try {
-          this.#plans.set(key, { targets: batch.targets, slots: batch.realSlots });
+          this.#plans.set(key, { notes, targets: batch.targets, slots: batch.realSlots });
           const answer = await this.#ask(NOTES, stop, batch.body);
           if (answer.status === 410 && client === this.#session && !renewed) {
             // The node dropped the key, perhaps by restarting under other params.
@@ -224,7 +243,7 @@ export class RavenHistorySource<H, R extends Restored> implements HistorySource<
           const body = accepted(answer);
           const cells = protocol("rows", () => client.openNotes(batch, body));
           this.#plans.delete(key);
-          return cells;
+          return { notes, cells };
         } finally {
           batch.free();
         }
@@ -266,7 +285,9 @@ export class RavenHistorySource<H, R extends Restored> implements HistorySource<
     for (;;) {
       const answer = await this.#send(path, stop, body);
       if (!isBusy(answer)) return answer;
-      const wait = Math.max(MIN_RETRY_MS, 1_000 * (Number(answer.retryAfter ?? 1) || 0));
+      // A date is as good as no number: a second.
+      const asked = Number(answer.retryAfter ?? 1);
+      const wait = Math.max(MIN_RETRY_MS, 1_000 * (Number.isFinite(asked) ? asked : 1));
       if (performance.now() + wait > until) {
         throw new HowlError("Busy", "the node is busy", { status: answer.status });
       }
@@ -286,6 +307,12 @@ export class RavenHistorySource<H, R extends Restored> implements HistorySource<
       }
     }
   }
+}
+
+/** `wanted` and notes of the list picked at random, `MIN_ROWS` at least. */
+function withOthers(wanted: readonly ListedNote[], list: LogList): ListedNote[] {
+  const picks = crypto.getRandomValues(new Uint32Array(Math.max(0, MIN_ROWS - wanted.length)));
+  return [...wanted, ...Array.from(picks, (pick) => noteAt(list, 1 + (pick % list.notes.length))!)];
 }
 
 function isBusy(answer: Answer): boolean {

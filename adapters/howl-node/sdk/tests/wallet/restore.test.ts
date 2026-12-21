@@ -100,7 +100,7 @@ describe.skipIf(!existsSync(WALLETS))("a wallet restored through the node", () =
     const want: Account = await state.restoreAccount(key, await read(raw, pool, direct(raw), head));
     const moved = { up: 0, down: 0 };
     let passes = 0;
-    const source = new RavenHistorySource<any, Account>({
+    const source = new RavenHistorySource({
       ...node,
       onExchange: (e) => {
         moved.up += e.bytesUp;
@@ -207,7 +207,7 @@ describe.skipIf(!existsSync(WALLETS))("a wallet restored through the node", () =
 
     const through = async (logs: readonly ChainLog[], head = liveRun.head) => {
       const node = new FakeNode(liveRun.pool, logs, head);
-      const source = new RavenHistorySource<any, Account>({ url: "http://node.example", wasm: fakeWasm, fetch: node.fetch });
+      const source = new RavenHistorySource({ url: "http://node.example", wasm: fakeWasm, fetch: node.fetch });
       return source.read({
         minBlock: 0,
         build: (served, toBlock) => read(raw, pool, served, toBlock),

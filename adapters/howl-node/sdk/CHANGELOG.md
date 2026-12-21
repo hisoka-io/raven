@@ -9,9 +9,10 @@ This release reads the pool that runs on Sepolia, and pairs with a node that ser
   wallet's own reader and restore over the node's public logs, reads the rows the restore names
   privately, and returns the history, the restored account and the block both are of.
 - `read` throws a short reason when the node is stopped, slow, busy or behind, and what `build`
-  throws. Every wait is a setting.
+  throws. Every wait is a setting, and `waits.totalMs` bounds one whole read.
 - `fetch` and `wasmBytes` carry every request and load the wasm, so the page's own `fetch` stays unused.
 - `onExchange` reports every exchange: route, bytes up, bytes down, time and status.
+- Every private row, kept ones too, must hold the words the list names for its note.
 - `openedRows()` and the `openedRows` option keep rows across page loads.
 - It replaces `RavenHowlSource`, the tag-prefix feed, the Merkle witnesses, the multisig scan and the
   `DiscoverySource` and `MerkleWitnessSource` ports: the wallet's restore builds all of it from logs.

@@ -34,14 +34,17 @@ const state = await source.read(ask).catch(() => readPlainLogs(ask));
 
 ## Install
 
+`pnpm check-pack --out <dir>` writes four tarballs: this package and one of the wasm for each place it
+runs in. Install this one with the one for yours:
+
 | Runs in | Wasm package |
 |---|---|
-| A page or an extension that loads the wasm from its bytes | `@hisoka-io/howl-client-wasm-web@alpha` |
-| A page built by a bundler (webpack 5, Vite, Rollup) | `@hisoka-io/howl-client-wasm-bundler@alpha` |
-| Node 20 or later | `@hisoka-io/howl-client-wasm@alpha` |
+| A page or an extension that loads the wasm from its bytes | `@hisoka-io/howl-client-wasm-web` |
+| A page built by a bundler (webpack 5, Vite, Rollup) | `@hisoka-io/howl-client-wasm-bundler` |
+| Node 20 or later | `@hisoka-io/howl-client-wasm` |
 
-Install one of them beside `@hisoka-io/raven-howl-client@alpha`. The page's content security policy
-allows WebAssembly with `script-src 'self' 'wasm-unsafe-eval'`. The package runs under
+The page's content security policy allows WebAssembly with `script-src 'self' 'wasm-unsafe-eval'`, and
+the page is served over HTTPS or from `localhost`. The package runs under
 `Cross-Origin-Opener-Policy: same-origin` with `Cross-Origin-Embedder-Policy: require-corp`.
 
 ## Options
@@ -56,6 +59,7 @@ allows WebAssembly with `script-src 'self' 'wasm-unsafe-eval'`. The package runs
 | `waits.busyMs` | 10,000 | for a busy node, per request |
 | `waits.behindMs` | 30,000 | for a node that trails `minBlock` |
 | `waits.pollMs` | 1,000 | between two looks at a node that trails |
+| `waits.totalMs` | 55,000 | for everything one `read` asks the node |
 | `onExchange` | | called with `{ route, bytesUp, bytesDown, ms, status }` for every exchange, failed ones too |
 | `keyMode` | `"session"` | `"inline"` sends a new key with every private read |
 | `openedRows` | | rows kept from an earlier `source.openedRows()` |
@@ -67,8 +71,12 @@ The source keeps the logs and the opened rows between reads, so a later `read` d
 new. `openedRows()` returns the rows for the wallet to store beside its notes. `close()` ends a read
 under way and drops the key.
 
+Every private row must hold the words the list names for its note, by their hash, before it reaches the
+wallet; so must a row from `openedRows`.
+
 `build` gets a `ListSource`: a `LogSource` with the `blockHash` of the block the list ends at, for
-chain calls that name their block by hash.
+chain calls that name their block by hash, and those hashes as `seals`. Pass the newest block the
+wallet's own RPC knows as `minBlock` to hold the node to it.
 
 ## Reasons
 
@@ -88,7 +96,7 @@ chain calls that name their block by hash.
 | Item | Bytes |
 |---|---:|
 | Session key, once per session | 15,398 up |
-| Private read of one row | 7,475 up, 9,278 down |
+| Private read of up to 4 rows, one at least whenever the list grew | 29,855 up, 36,914 down |
 | Private read of 16 rows | 119,375 up, 147,458 down |
 
 ## Develop

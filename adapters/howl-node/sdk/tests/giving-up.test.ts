@@ -99,12 +99,51 @@ it("waits for the wallet's last block, and gives up after 30 seconds", async () 
   node.head = 12;
   await vi.advanceTimersByTimeAsync(1_000);
   expect((await caughtUp).block).toBe(12);
-  expect(node.asked).toHaveLength(6);
+  expect(node.asked.filter((a) => a.route === "/howl/v1/logs")).toHaveLength(6);
 
   const { error, ms } = await failure(sourceOver(node).read(toyWallet([], 13).ask));
   expect([error.kind, error.message, ms]).toEqual(["Behind", "the node is at block 12, before block 13", 30_000]);
   const close = sourceOver(node, { waits: { behindMs: 2_000 } });
   expect((await failure(close.read(toyWallet([], 13).ask))).ms).toBe(2_000);
+});
+
+it("counts the time of an answer into the wait for the last block", async () => {
+  const node = recordedNode();
+  node.head = 12;
+  node.fault = async (_, honest) => {
+    await new Promise((resolve) => setTimeout(resolve, 4_800));
+    return honest();
+  };
+  const { error, ms } = await failure(sourceOver(node).read(toyWallet([], 13).ask));
+  expect([error.kind, ms]).toEqual(["Behind", 34_800]);
+});
+
+it("gives up on a node that keeps answering and is never done", async () => {
+  const node = recordedNode();
+  let head = 100;
+  node.fault = async (_, honest) => {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const [last] = raw.slice(-1);
+    node.pageBlocks = 1;
+    head += 1;
+    node.head = head + 1;
+    node.logs = [...node.logs, { ...last!, topics: ["0x" + "0e".repeat(32)], data: "0x", blockNumber: head, index: 0 }, { ...last!, topics: ["0x" + "0e".repeat(32)], data: "0x", blockNumber: head + 1, index: 0 }].filter(
+      (l, i, all) => all.findIndex((m) => m.blockNumber === l.blockNumber && m.index === l.index) === i,
+    );
+    return honest();
+  };
+  const { error, ms } = await failure(sourceOver(node).read(toyWallet([]).ask));
+  expect([error.kind, error.message, ms]).toEqual(["Network", "the node was not done after 55 s", 55_000]);
+});
+
+it("takes a wait left undefined for its default", async () => {
+  const node = recordedNode();
+  const waits = { answerMs: undefined, busyMs: undefined, behindMs: undefined, pollMs: undefined, totalMs: undefined } as object;
+  expect((await failure(sourceOver(node, { waits }).read(toyWallet([], 99).ask))).ms).toBe(30_000);
+  node.fault = () => ({ status: 503, headers: { "retry-after": "Mon, 21 Dec 2026 19:00:00 GMT" } });
+  node.asked.length = 0;
+  expect((await failure(sourceOver(node, { waits }).read(toyWallet([]).ask))).ms).toBe(10_000);
+  expect(node.asked.length).toBeLessThan(12);
 });
 
 it("throws what build throws, and asks for the whole list again next time", async () => {
@@ -120,13 +159,16 @@ it("throws what build throws, and asks for the whole list again next time", asyn
 });
 
 it("refuses a row that is not the one the list names", async () => {
-  // offsets inside a cell: version, kind, leaf index, leaf prefix, a slot an own note leaves empty
+  // offsets inside a cell: version, kind, leaf index, leaf prefix, the sealed words, a slot an own
+  // note leaves empty
   for (const [at, why] of [
     [0, "rows of version"],
     [1, "does not match its list"],
     [5, "does not match its list"],
     [6, "does not match its list"],
     [21, "does not match its list"],
+    [22, "does not match its list"],
+    [181, "does not match its list"],
     [245, "does not match its list"],
   ] as const) {
     const before = alive.count;

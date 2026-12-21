@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { HowlError, type Exchange } from "../src/index.js";
+import { HowlError, type Exchange, type OpenedRow } from "../src/index.js";
 import { alive } from "./helpers/fakeNode.js";
 import { NODE_URL, POOL, recordedNode, sourceOver, toyWallet } from "./helpers/toyWallet.js";
 import { chainLogs, recorded, sealedWords } from "./helpers/vectors.js";
@@ -18,7 +18,8 @@ it("reads the rows the restore names, pass by pass, and fills them in as logged"
   expect(block).toBe(recorded.head);
   expect(wallet.seen).toHaveLength(4);
   expect(wallet.seen.every((pass) => pass.block === block)).toBe(true);
-  expect(node.batches.map((rows) => rows.length)).toEqual([2, 1, 4]);
+  expect(node.batches.map((rows) => rows.length)).toEqual([4, 4, 4]);
+  expect(node.batches).toEqual([[1, 4], [7], [2, 9, 12]].map((step) => expect.arrayContaining(step)));
   expect(node.routes()).toEqual(["logs", "params", "session", "notes", "notes", "notes"]);
   const opened = new Set(restored.opened);
   const want = raw.map((l) => {
@@ -28,7 +29,8 @@ it("reads the rows the restore names, pass by pass, and fills them in as logged"
   expect(history.logs).toEqual(want);
   source.close();
   await source.read(toyWallet([]).ask);
-  expect(alive.count).toBe(0);
+  source.close();
+  await vi.waitFor(() => expect(alive.count).toBe(0));
 });
 
 it("keeps the list and the rows between reads", async () => {
@@ -43,13 +45,52 @@ it("keeps the list and the rows between reads", async () => {
   const { restored, block } = await source.read(toyWallet([[1, 2], [3]], recorded.head).ask);
   expect([restored.opened, block]).toEqual([[1, 2, 3], recorded.head]);
   expect(node.asked.map((a) => a.url)).toEqual([`/howl/v1/logs?since=12&hash=${node.hash(12)}&contracts=0x0102030405060708`, "/howl/v1/notes"]);
-  expect(node.batches.at(-1)).toEqual([3]);
+  expect(node.batches.at(-1)).toEqual(expect.arrayContaining([3]));
   expect(routes).toEqual(["/howl/v1/logs", "/howl/v1/notes"]);
 
   const later = sourceOver(node, { openedRows: JSON.parse(JSON.stringify(source.openedRows())) });
   node.asked.length = 0;
   expect((await later.read(toyWallet([[1, 2], [3]]).ask)).restored.opened).toEqual([1, 2, 3]);
+  // nothing it lacks, and yet the one read every wallet does
+  expect(node.routes()).toEqual(["logs", "params", "session", "notes"]);
+  node.asked.length = 0;
+  await later.read(toyWallet([[1, 2], [3]]).ask);
   expect(node.routes()).toEqual(["logs"]);
+});
+
+it("reads as much and as often whether or not the new notes are its own", async () => {
+  const traffic = await Promise.all(
+    [[], [[17]], [[16, 17]], [[18]]].map(async (own) => {
+      const node = recordedNode();
+      node.head = 12;
+      const source = sourceOver(node);
+      await source.read(toyWallet([]).ask);
+      node.asked.length = 0;
+      const seen: [string, number][] = [];
+      for (node.head of [recorded.head, recorded.head + 1]) await source.read(toyWallet(own).ask);
+      for (const { route, body } of node.asked) seen.push([route, body.length]);
+      return seen;
+    }),
+  );
+  expect(traffic[0]).toEqual([
+    ["/howl/v1/logs", 0],
+    ["/howl/v1/notes", 15 + 4 * 7_460],
+    ["/howl/v1/logs", 0],
+  ]);
+  for (const other of traffic) expect(other).toEqual(traffic[0]);
+});
+
+it("reads a kept row again when it does not hold the words the list names", async () => {
+  const node = recordedNode();
+  const first = sourceOver(node);
+  await first.read(toyWallet([[1, 2]]).ask);
+  const [one, two] = first.openedRows() as [OpenedRow, OpenedRow];
+  const altered = { ...two, words: two.words.replace(/.$/, (c) => (c === "0" ? "1" : "0")) };
+  node.batches.length = 0;
+  const later = sourceOver(node, { openedRows: [one, altered] });
+  await later.read(toyWallet([[1, 2]]).ask);
+  expect(node.batches).toEqual([expect.arrayContaining([2])]);
+  expect(later.openedRows()).toEqual([one, two]);
 });
 
 it("reads a row again when the chain put another leaf in its place", async () => {
@@ -68,7 +109,7 @@ it("reads a row again when the chain put another leaf in its place", async () =>
   // the cursor was refused, so the list started again
   expect(node.routes()).toEqual(["logs", "logs", "notes"]);
   expect(node.asked[1]!.url).toBe("/howl/v1/logs");
-  expect(node.batches.at(-1)).toEqual([17]);
+  expect(node.batches.at(-1)).toEqual(expect.arrayContaining([17]));
 });
 
 it("joins the pages of a long list, and starts again when the chain moves between two", async () => {
@@ -76,7 +117,7 @@ it("joins the pages of a long list, and starts again when the chain moves betwee
   node.pageBlocks = 3;
   const { history } = await sourceOver(node).read(toyWallet([]).ask);
   expect(history.logs).toHaveLength(raw.length);
-  expect(node.asked.length).toBe(Math.ceil(recorded.head / 3));
+  expect(node.routes().filter((r) => r === "logs")).toHaveLength(Math.ceil(recorded.head / 3));
 
   const moved = recordedNode();
   moved.pageBlocks = 6;
@@ -85,7 +126,8 @@ it("joins the pages of a long list, and starts again when the chain moves betwee
     return undefined;
   };
   await sourceOver(moved).read(toyWallet([]).ask);
-  expect(moved.asked.map((a) => a.url.replace(/&hash.*/, ""))).toEqual([
+  const lists = moved.asked.filter((a) => a.route === "/howl/v1/logs");
+  expect(lists.map((a) => a.url.replace(/&hash.*/, ""))).toEqual([
     "/howl/v1/logs",
     "/howl/v1/logs?since=6",
     "/howl/v1/logs",
@@ -114,7 +156,7 @@ it("runs two reads one after the other over one list and one session", async () 
   const [a, b] = await Promise.all([source.read(toyWallet([[1], [2]]).ask), source.read(toyWallet([[2], [5]]).ask)]);
   expect([a.restored.opened, b.restored.opened]).toEqual([[1, 2], [2, 5]]);
   expect(node.routes()).toEqual(["logs", "params", "session", "notes", "notes", "logs", "notes"]);
-  expect(node.batches).toEqual([[1], [2], [5]]);
+  expect(node.batches).toEqual([[1], [2], [5]].map((step) => expect.arrayContaining(step)));
   // a read that fails does not hold back the next
   const failing = source.read({ ...toyWallet([]).ask, build: () => Promise.reject(new Error("no")) });
   const next = source.read(toyWallet([[1]]).ask);
@@ -184,9 +226,16 @@ it("reports every exchange, failed ones too, with the bytes that moved", async (
     ["/howl/v1/params", 0, 0, null],
     ["/howl/v1/params", 0, 84, 200],
     ["/howl/v1/session", 15_398, 76, 200],
-    ["/howl/v1/notes", 15 + 2 * 7_460, 66 + 2 * 9_212, 200],
+    ["/howl/v1/notes", 15 + 4 * 7_460, 66 + 4 * 9_212, 200],
   ]);
   expect(seen.every((e) => e.ms >= 0)).toBe(true);
+});
+
+it("a hook that throws does not end the read", async () => {
+  const onExchange = () => {
+    throw new Error("the page's own fault");
+  };
+  expect((await sourceOver(recordedNode(), { onExchange }).read(toyWallet([[1]]).ask)).restored.opened).toEqual([1]);
 });
 
 it("uses only the fetch it was given", async () => {

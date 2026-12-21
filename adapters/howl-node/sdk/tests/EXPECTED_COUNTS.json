@@ -1,7 +1,7 @@
 {
   "_comment": "Held exactly by scripts/check-test-count.mjs, for a run with HOWL_NODE_BIN set and DARKPOOL unset (CI). The skipped file is tests/wallet/restore.test.ts, which needs a Howl checkout. Any other skip is a regression.",
   "testFiles": 5,
-  "passed": 28,
+  "passed": 34,
   "skipped": 8,
   "skippedFiles": 1
 }

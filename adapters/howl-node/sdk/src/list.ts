@@ -14,6 +14,8 @@ export interface ChainLog {
 export interface ListSource extends LogSource {
   /** Hash of the block the list ends at. */
   readonly blockHash: string;
+  /** What the list says each note's sealed words hash to, from leaf 1 on; see `sealOf`. */
+  readonly seals: readonly string[];
 }
 
 /** The one provider call a wallet's reader makes; an ethers `Provider` satisfies it. */
@@ -32,6 +34,8 @@ const ROW_VERSION = 2;
 const ROW_KIND_PAYMENT = 1;
 const ROW_KINDS = 3;
 
+const SEAL_BYTES = 16;
+
 const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
 
 function hex(bytes: Uint8Array): string {
@@ -40,12 +44,19 @@ function hex(bytes: Uint8Array): string {
   return out;
 }
 
+/** The first 16 bytes of the SHA-256 of sealed words, given as `0x` and hex. */
+export async function sealOf(words: string): Promise<string> {
+  const bytes = Uint8Array.from({ length: words.length / 2 - 1 }, (_, i) => parseInt(words.slice(2 + 2 * i, 4 + 2 * i), 16));
+  return `0x${hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes), 0, SEAL_BYTES))}`;
+}
+
 const bad = (why: string): HowlError => new HowlError("Protocol", `the node's list ${why}`);
 
-/** A log as listed: `sealed` words are missing at the end of its data. */
+/** A log as listed: `sealed` words are missing at the end of its data, and `seal` is what they hash to. */
 interface ListedLog {
   readonly log: ChainLog;
   readonly sealed: number;
+  readonly seal: string;
 }
 
 /** What the node takes to go on from here. */
@@ -131,7 +142,8 @@ export function decodePage(body: Uint8Array): Page {
     const dataBytes = r.uint(4);
     const topics = signature === undefined ? [] : [signature];
     for (let i = 0; i < more; i++) topics.push(r.hex(32));
-    logs.push({ log: { address, blockNumber, index, removed: false, topics, data: r.hex(dataBytes) }, sealed });
+    const log = { address, blockNumber, index, removed: false, topics, data: r.hex(dataBytes) };
+    logs.push({ log, sealed, seal: sealed === 0 ? "0x" : r.hex(SEAL_BYTES) });
   }
   r.end();
   if (through > block) throw bad("runs past its own block");
@@ -183,36 +195,45 @@ export function append(held: LogList | null, page: Page): LogList {
   return { through: page.through, throughHash: page.throughHash, position: page.position, logs, notes };
 }
 
-interface ListedNote {
+/** A note of the list, by its place in the tree. */
+export interface ListedNote {
   readonly leafIndex: number;
   readonly leaf: string;
   readonly sealed: number;
+  readonly seal: string;
 }
 
 /** The note at `leafIndex`, `undefined` when the list holds none there. */
 export function noteAt(list: LogList, leafIndex: number): ListedNote | undefined {
   const note = list.notes[leafIndex - 1];
-  return note && { leafIndex, leaf: note.log.topics[LEAF_TOPIC]!, sealed: note.sealed };
+  return note && { leafIndex, leaf: note.log.topics[LEAF_TOPIC]!, sealed: note.sealed, seal: note.seal };
 }
 
-/** The row in `cell`, once its version, kind, leaf index and leaf prefix are those of `note`. */
-export function openRow(cell: Uint8Array, note: ListedNote): OpenedRow {
+/** Whether `row` holds the words the list names for `note`. */
+export async function holds(row: OpenedRow, note: ListedNote | undefined): Promise<boolean> {
+  return note?.leaf === row.leaf && row.words.length === 2 + 64 * note.sealed && (await sealOf(row.words)) === note.seal;
+}
+
+/** The row in `cell`, once its version, kind, leaf index, leaf prefix and words are those of `note`. */
+export async function openRow(cell: Uint8Array, note: ListedNote): Promise<OpenedRow> {
   // version u8 | kind u8 | leaf index u32 | leaf[0..16] | words
   const version = cell[0];
   if (version !== ROW_VERSION) throw new HowlError("Protocol", `the node serves rows of version ${version}, not ${ROW_VERSION}`);
   const kind = cell[1]!;
   const end = 22 + 32 * note.sealed;
   const index = new DataView(cell.buffer, cell.byteOffset, cell.byteLength).getUint32(2);
+  const row = { leafIndex: note.leafIndex, leaf: note.leaf, words: `0x${hex(cell.subarray(22, end))}` };
   if (
     kind >= ROW_KINDS ||
     (kind === ROW_KIND_PAYMENT) !== (note.sealed === PAYMENT_WORDS) ||
     index !== note.leafIndex ||
     `0x${hex(cell.subarray(6, 22))}` !== note.leaf.slice(0, 34) ||
-    cell.subarray(end).some((b) => b !== 0)
+    cell.subarray(end).some((b) => b !== 0) ||
+    !(await holds(row, note))
   ) {
     throw new HowlError("Protocol", "a row of the node does not match its list; the chain may have reorganised");
   }
-  return { leafIndex: note.leafIndex, leaf: note.leaf, words: `0x${hex(cell.subarray(22, end))}` };
+  return row;
 }
 
 /** The list as a provider would answer it, with zeros for every sealed word `rows` does not hold. */
@@ -224,6 +245,7 @@ export function logSource(list: LogList, rows: ReadonlyMap<number, OpenedRow>): 
   });
   return {
     blockHash: list.throughHash,
+    seals: list.notes.map((note) => note.seal),
     async getLogs({ address, fromBlock, toBlock }) {
       if (toBlock > list.through) throw new RangeError(`the list ends at block ${list.through}, before block ${toBlock}`);
       const wanted = new Set(address.map((a) => a.toLowerCase()));
