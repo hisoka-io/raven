@@ -242,14 +242,10 @@ jobs:
       - name: job selector red-proof
         if: ${{ !cancelled() }}
         run: scripts/ci-changes-selftest.sh
-      # The scripts that decide where each AVX-512 differential is required, and the check that
-      # the nightly Howl e2e plant went red for the planted fault alone.
+      # The scripts that decide where each AVX-512 differential is required.
       - name: SIMD capability red-proof
         if: ${{ !cancelled() }}
         run: scripts/simd-capability-selftest.sh
-      - name: e2e plant checker red-proof
-        if: ${{ !cancelled() }}
-        run: python3 -I adapters/howl-node/e2e/test_check_plant.py
 
   advisories:
     name: cargo-deny full check (every workspace)

@@ -1,12 +1,11 @@
 name: Howl e2e
 
-# Howl's own contracts, at a pinned commit of their public repository, deployed on a local anvil chain;
-# the Raven Howl node built from this commit following that chain; wallets on this commit's SDK and
-# wasm client sending real proofs. Each wallet is graded after every transaction against an independent
-# scan of the chain's logs, and the run fails on any mismatch. See adapters/howl-node/e2e/run.sh.
+# Howl's own contracts, at a pinned commit of their public repository, run in full on a local anvil
+# chain; the Raven Howl node built from this commit following that chain; the wallet of that commit
+# restored through this commit's client and from the raw logs. The node's public list is compared with
+# the chain's logs through a fork and a restart. See adapters/howl-node/e2e/check.sh.
 #
-# Not on push: the proofs are real, so a run takes tens of minutes. Nightly runs the default suites;
-# a manual run can pick suites, e.g. `full:1` for the long run with outsider load and a 70,000-leaf pool.
+# Not on push: the run's proofs are real, so it takes tens of minutes.
 #
 # Beside it, the same SDK in headless Chromium, as a bundled page and as an unpacked MV3 extension,
 # against a node following a local chain: adapters/howl-node/sdk/scripts/browser-smoke.sh.
@@ -15,11 +14,6 @@ on:
     # after the main nightly at 03:00
     - cron: "30 4 * * *"
   workflow_dispatch:
-    inputs:
-      suites:
-        description: "run.sh suites, e.g. nightly | sim:2 smoke:1 | full:1"
-        required: false
-        default: nightly
 
 permissions:
   contents: read
@@ -35,10 +29,9 @@ env:
 
 jobs:
   e2e:
-    name: Howl contracts + Raven node + SDK (agents, real proofs)
+    name: Howl contracts + Raven node + client (real proofs)
     runs-on: ubuntu-latest
-    # the long run needs hours; a hosted job's ceiling is six
-    timeout-minutes: ${{ contains(inputs.suites, 'full') && 360 || 90 }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,9 +45,8 @@ jobs:
           ref: ${{ steps.pin.outputs.rev }}
           path: darkpool
           persist-credentials: false
-      # Toolchains as Howl's CI pins them at that commit: their nargo action, native bb 5.0.0 (the
-      # Kage settlement proof is recursive, which bb.js does not build) and their pnpm. Node 22 rather
-      # than their 20: the harness imports workspace packages that ship TypeScript sources.
+      # Toolchains as Howl's CI pins them at that commit: their nargo action, native bb (the
+      # settlement proof is recursive, which bb.js does not build) and their pnpm.
       - uses: ./darkpool/.github/actions/setup-nargo
       # the native bb the pinned Howl prover checks for, from its own checksummed setup
       - uses: ./darkpool/.github/actions/setup-bb
@@ -81,40 +73,23 @@ jobs:
             adapters/howl-node/client-wasm
       - name: install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
-      - name: plant checker red-proof
-        run: python3 -I adapters/howl-node/e2e/test_check_plant.py
-      - name: stage the harness into Howl's checkout
-        run: adapters/howl-node/e2e/run.sh darkpool e2e-out stage
-      - name: build the node
-        run: cargo build --release --manifest-path adapters/howl-node/Cargo.toml -p howl-node --locked
-      - name: build the wasm client (nodejs)
-        working-directory: adapters/howl-node/client-wasm
-        run: wasm-pack build --release --target nodejs --scope hisoka-io --out-dir pkg-node --out-name howl_client_wasm
-      - name: build the SDK
-        working-directory: adapters/howl-node/sdk
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm run build
-      - name: build Howl's packages and contracts
+      - name: install Howl's packages
         working-directory: darkpool
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm turbo run build --filter=evm-contracts...
-      - name: run the suites
+        run: pnpm install --frozen-lockfile
+      - name: run Howl's contracts on a local chain and keep it
+        run: adapters/howl-node/e2e/local-run.sh darkpool e2e-out
+      - name: check the node and its client against it
         env:
-          SUITES: ${{ github.event_name == 'workflow_dispatch' && inputs.suites || 'nightly' }}
-        # run.sh refuses a suite name it does not know
-        run: |
-          # shellcheck disable=SC2086  # SUITES is a list of suite names, one argument each
-          adapters/howl-node/e2e/run.sh darkpool e2e-out $SUITES
+          DARKPOOL: ${{ github.workspace }}/darkpool
+          LOCAL_RUN: ${{ github.workspace }}/e2e-out
+        run: adapters/howl-node/e2e/check.sh reader row list wallet giveup
       - name: keep the run logs
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
           name: howl-e2e-${{ github.run_id }}
           path: |
-            e2e-out/
-            !e2e-out/**/node-data/
+            e2e-out/work/**/*.log
           retention-days: 14
           if-no-files-found: ignore
 

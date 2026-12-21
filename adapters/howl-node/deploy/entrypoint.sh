@@ -12,7 +12,8 @@
 #                             the walk depth (--walk-blocks, 64)
 #   HOWL_CHAIN_ID             chain id
 #   HOWL_POOL                 the pool's address, 0x-prefixed
-#   HOWL_DEPLOYMENT_BLOCK     the block the pool was deployed in
+#   HOWL_KEYSTORE             address of the keystore the pool was initialised with, 0x-prefixed
+#   HOWL_DEPLOYMENT_BLOCK     the block the first of pool and keystore was deployed in
 #   HOWL_PARAM_SET            2 or 1 (default 2)
 #   HOWL_DATA_DIR             the table and key material (default: RAILWAY_VOLUME_MOUNT_PATH when
 #                             set, else /data, the image's volume)
@@ -35,6 +36,16 @@ whole() {  # name value
   esac
 }
 
+address() {  # name value
+  case $2 in
+    0x????????????????????????????????????????) ;;
+    *) die "$1 '$2' is not a 0x-prefixed 20-byte address" ;;
+  esac
+  case ${2#0x} in
+    *[!0-9a-fA-F]*) die "$1 '$2' is not hex" ;;
+  esac
+}
+
 if [ "${1:-}" = --print-args ]; then
   shift
   print=1
@@ -45,14 +56,8 @@ fi
 [ -n "${HOWL_NODE_RPC_URL:-}" ] || [ "$print" = 1 ] || die "HOWL_NODE_RPC_URL is not set"
 whole HOWL_CHAIN_ID "${HOWL_CHAIN_ID:-}"
 whole HOWL_DEPLOYMENT_BLOCK "${HOWL_DEPLOYMENT_BLOCK:-}"
-pool=${HOWL_POOL:-}
-case $pool in
-  0x????????????????????????????????????????) ;;
-  *) die "HOWL_POOL '$pool' is not a 0x-prefixed 20-byte address" ;;
-esac
-case ${pool#0x} in
-  *[!0-9a-fA-F]*) die "HOWL_POOL '$pool' is not hex" ;;
-esac
+address HOWL_POOL "${HOWL_POOL:-}"
+address HOWL_KEYSTORE "${HOWL_KEYSTORE:-}"
 param_set=${HOWL_PARAM_SET:-2}
 case $param_set in
   1 | 2) ;;
@@ -74,14 +79,15 @@ for arg in "$@"; do
     --data-dir | --data-dir=*) die "set HOWL_DATA_DIR, not $arg" ;;
     --chain-id | --chain-id=*) die "set HOWL_CHAIN_ID, not $arg" ;;
     --pool | --pool=*) die "set HOWL_POOL, not $arg" ;;
+    --keystore | --keystore=*) die "set HOWL_KEYSTORE, not $arg" ;;
     --deployment-block | --deployment-block=*) die "set HOWL_DEPLOYMENT_BLOCK, not $arg" ;;
     --param-set | --param-set=*) die "set HOWL_PARAM_SET, not $arg" ;;
     --listen | --listen=*) die "set PORT, not $arg" ;;
   esac
 done
 
-set -- --data-dir "$data" --chain-id "$HOWL_CHAIN_ID" --pool "$pool" \
-  --deployment-block "$HOWL_DEPLOYMENT_BLOCK" --param-set "$param_set" \
+set -- --data-dir "$data" --chain-id "$HOWL_CHAIN_ID" --pool "$HOWL_POOL" \
+  --keystore "$HOWL_KEYSTORE" --deployment-block "$HOWL_DEPLOYMENT_BLOCK" --param-set "$param_set" \
   --listen "0.0.0.0:$port" "$@"
 
 if [ "$print" = 1 ]; then

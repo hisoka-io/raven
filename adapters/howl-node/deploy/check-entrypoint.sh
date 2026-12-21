@@ -14,6 +14,9 @@ if [ "${1:-}" = --red-proof ]; then
   status=0
   for plant in 's/--listen | --listen=\*) die/--never) die/' \
                's/--data-dir | --data-dir=\*) die/--never) die/' \
+               's/--keystore | --keystore=\*) die/--never) die/' \
+               's/^address HOWL_KEYSTORE .*$/:/' \
+               's/--keystore "\$HOWL_KEYSTORE"/--keystore "$HOWL_POOL"/' \
                's/^  1 | 2) ;;$/  *) ;;/' \
                's/^\[ -n "\${HOWL_NODE_RPC_URL:-}" \] || /true || /' \
                's/--listen "0.0.0.0:\$port"/--listen "0.0.0.0:8645"/'; do
@@ -34,6 +37,7 @@ failed=0
 data=$(mktemp -d)
 trap 'rm -rf "$data"' EXIT
 pool=0x6DABb5682A62b3827eE7e0E02F1DACE896AD457a
+keystore=0x5FbDB2315678afecb367f032d93F642f64180aa3
 # A copy whose node binary is never there, so a check that let a bad value through ends in a
 # failed exec (127), not in a node that happens to be installed.
 sed 's|^node=.*$|node=/nonexistent/howl-node|' "$entry" > "$data/entrypoint.sh"
@@ -46,7 +50,7 @@ run() {  # run <env assignments...> -- <args...>: the entrypoint under exactly t
   env -i PATH="$PATH" "${vars[@]}" sh "$data/entrypoint.sh" "$@"
 }
 
-base=(HOWL_CHAIN_ID=421614 HOWL_POOL=$pool HOWL_DEPLOYMENT_BLOCK=312414608 HOWL_DATA_DIR=$data)
+base=(HOWL_CHAIN_ID=421614 HOWL_POOL=$pool HOWL_KEYSTORE=$keystore HOWL_DEPLOYMENT_BLOCK=312414608 HOWL_DATA_DIR=$data)
 
 renders() {  # renders <expected> <env...> -- <args...>
   local want=$1; shift
@@ -64,25 +68,28 @@ refuses() {  # refuses <message part> <env...> -- <args...>
   fi
 }
 
-renders "--data-dir $data --chain-id 421614 --pool $pool --deployment-block 312414608 --param-set 2 --listen 0.0.0.0:8645" \
+renders "--data-dir $data --chain-id 421614 --pool $pool --keystore $keystore --deployment-block 312414608 --param-set 2 --listen 0.0.0.0:8645" \
   "${base[@]}" -- --print-args
-renders "--data-dir $data --chain-id 421614 --pool $pool --deployment-block 312414608 --param-set 1 --listen 0.0.0.0:9100 --rate 7" \
+renders "--data-dir $data --chain-id 421614 --pool $pool --keystore $keystore --deployment-block 312414608 --param-set 1 --listen 0.0.0.0:9100 --rate 7" \
   "${base[@]}" HOWL_PARAM_SET=1 PORT=9100 -- --print-args --rate 7
-renders "--data-dir /data --chain-id 421614 --pool $pool --deployment-block 312414608 --param-set 2 --listen 0.0.0.0:8645" \
-  HOWL_CHAIN_ID=421614 HOWL_POOL=$pool HOWL_DEPLOYMENT_BLOCK=312414608 -- --print-args
+renders "--data-dir /data --chain-id 421614 --pool $pool --keystore $keystore --deployment-block 312414608 --param-set 2 --listen 0.0.0.0:8645" \
+  HOWL_CHAIN_ID=421614 HOWL_POOL=$pool HOWL_KEYSTORE=$keystore HOWL_DEPLOYMENT_BLOCK=312414608 -- --print-args
 
 # --print-args skips the endpoint check, so this one runs as a start would.
 refuses HOWL_NODE_RPC_URL "${base[@]}" --
 refuses HOWL_POOL HOWL_CHAIN_ID=1 HOWL_DEPLOYMENT_BLOCK=1 HOWL_DATA_DIR=$data -- --print-args
 refuses HOWL_POOL "${base[@]}" HOWL_POOL=0x12 -- --print-args
 refuses HOWL_POOL "${base[@]}" HOWL_POOL=0xZZABb5682A62b3827eE7e0E02F1DACE896AD457a -- --print-args
+refuses HOWL_KEYSTORE HOWL_CHAIN_ID=1 HOWL_POOL=$pool HOWL_DEPLOYMENT_BLOCK=1 HOWL_DATA_DIR=$data -- --print-args
+refuses HOWL_KEYSTORE "${base[@]}" HOWL_KEYSTORE=0x12 -- --print-args
+refuses HOWL_KEYSTORE "${base[@]}" HOWL_KEYSTORE=0xZZ00000000000000000000000000000000000000 -- --print-args
 refuses HOWL_CHAIN_ID "${base[@]}" HOWL_CHAIN_ID=x1 -- --print-args
 refuses HOWL_DEPLOYMENT_BLOCK "${base[@]}" HOWL_DEPLOYMENT_BLOCK= -- --print-args
 refuses HOWL_PARAM_SET "${base[@]}" HOWL_PARAM_SET=3 -- --print-args
 refuses PORT "${base[@]}" PORT=80a -- --print-args
 refuses HOWL_DATA_DIR "${base[@]}" HOWL_DATA_DIR=data -- --print-args
 refuses HOWL_DATA_DIR "${base[@]}" "HOWL_DATA_DIR=/da ta" -- --print-args
-for flag in --listen --listen=127.0.0.1:1 --data-dir --chain-id --pool --deployment-block --param-set; do
+for flag in --listen --listen=127.0.0.1:1 --data-dir --chain-id --pool --keystore --deployment-block --param-set; do
   refuses "not $flag" "${base[@]}" -- --print-args "$flag" x
 done
 

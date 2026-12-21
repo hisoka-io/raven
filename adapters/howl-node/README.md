@@ -1,34 +1,35 @@
 # Howl node
 
-Serves Howl wallets from one pool deployment. The node follows the pool's tree events on chain, keeps
-the discovery table (one 256-byte `howl-note-v1` cell per tree leaf), and answers four kinds of read:
+Serves Howl wallets from one pool deployment, on test networks. The node follows the pool, its keystore
+and every contract the pool names, and answers from one state at a time:
 
-- the **tag-prefix feed**: six bytes per leaf, in leaf order, read in resumable segments;
-- the **tree**: the leaves of any 1,024-leaf block, and the level-10 node of every full block, from
-  which a wallet folds the full depth-32 path of a note at any leaf count it chooses;
-- **private cell reads**: a batch of cells by leaf position, answered by PIR, either under a
-  session key uploaded once (`POST /howl/v1/session`) or with the key carried in the request;
-- a **sync** read that returns the feed delta, the new upper nodes and the newest block in one answer.
+- the **log list**: every log of those contracts, word for word, minus the sealed words of each note. It
+  is the same for everyone, and holds the sender records and nullifiers, so the device itself answers
+  "is mine spent";
+- **private rows**: one 256-byte row per note with its sealed words, read by position through PIR. The
+  node answers without knowing which notes are the wallet's. A batch runs under a session key uploaded
+  once (`POST /howl/v1/session`) or carries the key in the request;
+- the **tag index** and the **tree**: six bytes per leaf in leaf order, the leaves of any 1,024-leaf
+  block and the level-10 node of every full block.
 
 Every answer starts with the same 64-byte header: wire version, parameter-set id, route, and the tree
 state it was read from (leaf count, the chain block it reflects, the root at that count, and the count
-the pool's newest saved root covers). One answer is read from one state, and a row the feed shows is a
-row a private read returns.
+the pool's newest saved root covers). One answer is read from one state, and a note the list shows has
+its row in the same state.
 
-The node reads leaves from the pool's `GenesisSeeded`, `NewNote` and `NewPrivateMemo` events and roots
-from `CheckpointSaved(root, leafCount)`, and checks every saved root against its own tree at that
-count. A pool that saves a root per insertion (`LeafInserted`) reads the same way, each one a root over
-`leafIndex + 1` leaves. A spend proves at a count the pool saved a root over, so wallets build paths at
-the header's saved count by default. The layouts are in
-`wire/src/lib.rs` and pinned by `wire/tests/layout.rs`; the tree arithmetic is `wire/src/tree.rs`.
+Leaves come from the pool's `GenesisSeeded`, `NewNote`, `NewPrivateMemo` and `NoteCompleted` events and
+roots from `CheckpointSaved(root, leafCount)`; every saved root is checked against the node's own tree at
+that count. The layouts are in `wire/src/lib.rs` and `wire/src/list.rs`, pinned by
+`wire/tests/layout.rs`; the row is `howl-record` in `adapters/howl`.
 
 | Crate | What it holds |
 |---|---|
-| `wire` (`howl-wire`) | the answer header and bodies, the batch ladder, the tree arithmetic |
+| `wire` (`howl-wire`) | the answer header and bodies, the log list, the batch ladder, the tree arithmetic |
 | `store` (`howl-store`) | the durable positional table, its chain marks, and rewind for reorganisations |
-| `node` (`howl-node`) | chain follower, the served view and its encoded shards, the HTTP routes, the binary |
-| `client-wasm` (`howl-client-wasm`) | the wallet's side in WebAssembly: answer decoding, private reads under a fresh key, the verified tree |
-| `sdk` (`@hisoka-io/raven-howl-client`) | the TypeScript package a Howl wallet calls: feed scan, private reads, paths |
+| `node` (`howl-node`) | chain follower, the log list, the served view and its encoded shards, the HTTP routes, the binary |
+| `client-wasm` (`howl-client-wasm`) | the wallet's side in WebAssembly: private reads under a fresh key |
+| `sdk` (`@hisoka-io/raven-howl-client`) | the TypeScript package a Howl wallet reads its history through |
+| `e2e` | the checks of all of it against Howl's own contracts and wallet code |
 
 ## Running
 
@@ -36,8 +37,8 @@ the header's saved count by default. The layouts are in
 cargo build --release --manifest-path adapters/howl-node/Cargo.toml -p howl-node
 HOWL_NODE_RPC_URL=<json-rpc endpoint> \
   adapters/howl-node/target/release/howl-node --data-dir ./howl-data --chain-id <chain id> \
-  --pool <pool address, 0x-prefixed> --deployment-block <block the pool was deployed in> \
-  --listen 127.0.0.1:8645
+  --pool <pool address, 0x-prefixed> --keystore <the pool's keystore> \
+  --deployment-block <block the first of the two was deployed in> --listen 127.0.0.1:8645
 ```
 
 The endpoint is read from the environment so that a key in its URL stays out of the process list.
@@ -49,7 +50,7 @@ batch; the cores), `--walk-blocks` (64, at least 1, below), `--param-set` (2 or 
 default). The bounds of a public node are under [Serving in public](#serving-in-public).
 
 A log read starts at one block and doubles while it holds less than half of one table batch. When the
-endpoint refuses a read (a block-range or result cap, a timeout) or its answer passes 192 MiB, the
+endpoint refuses a read (a block-range or result cap, a timeout) or its answer passes 32 MiB, the
 read is halved and asked again at once, so `--max-range` needs no tuning to the endpoint's limits; a
 lower value only saves the refused reads on an endpoint with a small range cap.
 
@@ -58,19 +59,17 @@ reorganises below the node's newest block, the node returns to the newest block 
 chain still has and reads on from there. Within the walk depth (`--walk-blocks`, 64) of the head it
 reads the pool's leaf count there, which needs the endpoint to keep that block's state for the walk
 depth plus the blocks made during one step; deeper blocks need no old state, so a pruned endpoint
-serves a catch-up. A read near the head that the endpoint's caps or the table's batch cut to the walk
-depth or more below the head is read as a deeper range, so the count is never read deeper than the
-walk. A walk deeper than the endpoint's recent state fails each step near the head. Within the walk
-it also reads the header of every
-block it takes in, and applies the read only when the headers link to each other and to the node's
-newest block and every log names one of them; a read that spans a reorganisation is dropped and read
+serves a catch-up. A walk deeper than the endpoint's recent state fails each step near the head. Within
+the walk it also reads the header of every
+block it takes in and that block's logs by its hash, and applies the read only when the headers link to
+each other and to the node's newest block; a read that spans a reorganisation is dropped and read
 again. A leaf whose logged root the node's rows cannot reproduce takes the node back one recorded
 block further. A newest block the endpoint does not know is waited for a few polls while the
 endpoint's head block is one the node read; a head block the node did not read is a shorter chain,
 followed at once.
 
-The newest block's leaves start at `held`, so a sync with nothing new past `since` and `held` carries
-the header and three empty runs: 96 bytes.
+The table is durable; the list is held in memory. After a start the node reads the list back from the
+chain, checks that its leaves are the table's, and then serves both.
 
 ## Parameter sets
 
@@ -96,6 +95,7 @@ plain routes are the same bytes under either set apart from that id.
 | `GET /howl/v1/block/{b}` | the leaves of block `b` present at the answer's leaf count |
 | `GET /howl/v1/upper?since=K` | level-10 nodes of full blocks from `K` |
 | `GET /howl/v1/sync?since=N&upper=K&held=H` | the three reads above for the newest block, at one leaf count; the newest block's leaves start at leaf `H` when it falls inside that block (`held` is optional, 0 by default) |
+| `GET /howl/v1/logs?since=B&hash=H&contracts=C` | a page of the log list after the position an earlier page gave, from the first log without one: the last block covered, the position to read on from, and the logs. A page is cut near 1 MiB |
 | `POST /howl/v1/session` | a session handle for an uploaded packing key |
 | `POST /howl/v1/notes` | one response per query of a batch |
 | `GET /howl/v1/health` | liveness: `ok leaves=.. block=.. shards=..`, `200` while the process serves |
@@ -103,11 +103,12 @@ plain routes are the same bytes under either set apart from that id.
 | `GET /howl/v1/status` | plain text for the operator, under a bearer token: freshness, seats, queue, refusals |
 
 A read that names a position past the node's state is answered `409` with a header-only answer that
-states where the node stands.
+states where the node stands. So is a list position the chain no longer has, or one from before the pool
+named a contract with earlier logs: the caller reads the list from its start.
 
 ## Serving in public
 
-Every read route answers any caller: the feed is public, and a private read needs no account. The
+Every read route answers any caller: the list is public, and a private read needs no account. The
 one credential is the operator's: `GET /howl/v1/status` reports seats in use, the respond queue and
 the refusals of each bound, and opens only to `Authorization: Bearer <token>` with the token set in
 `HOWL_NODE_OPERATOR_TOKEN` (16 bytes at least, compared in constant time). Generate it at random,
@@ -145,7 +146,8 @@ checked out:
 docker build -f adapters/howl-node/deploy/Dockerfile -t howl-node .
 docker run -v howl-data:/data -p 8645:8645 \
   -e HOWL_NODE_RPC_URL=<json-rpc endpoint> -e HOWL_CHAIN_ID=<chain id> \
-  -e HOWL_POOL=<pool address> -e HOWL_DEPLOYMENT_BLOCK=<block> howl-node
+  -e HOWL_POOL=<pool address> -e HOWL_KEYSTORE=<keystore address> \
+  -e HOWL_DEPLOYMENT_BLOCK=<block> howl-node
 ```
 
 The node runs as an unprivileged user under `tini`, keeps its table and key material in the `/data`
@@ -190,8 +192,9 @@ container's restart policy brings it back.
 Before pointing a node at an endpoint, check it with the same reads the follower makes:
 
 ```sh
-HOWL_NODE_RPC_URL=<json-rpc endpoint> howl-node check --chain-id 421614 \
-  --pool 0x6DABb5682A62b3827eE7e0E02F1DACE896AD457a --deployment-block 312414608
+HOWL_NODE_RPC_URL=https://ethereum-sepolia-rpc.publicnode.com howl-node check --chain-id 11155111 \
+  --pool 0x17621323035148285F78638da2E28312f92D6250 \
+  --keystore 0xCE8F0E59111ee1D3439512f4f0f13E354999f2cb --deployment-block 12327852
 # in the image:
 docker run --rm -e HOWL_NODE_RPC_URL=<endpoint> --entrypoint howl-node howl-node check ...
 ```
@@ -199,20 +202,22 @@ docker run --rm -e HOWL_NODE_RPC_URL=<endpoint> --entrypoint howl-node howl-node
 It prints one line per check and exits `0` when the endpoint serves a node: `chain_id` (the endpoint's
 chain is the one given), `head`, `call_by_hash` (the pool's count by block hash at the head,
 EIP-1898), `state_at_walk_depth` (the same `--walk-blocks` below the head, so a pruned endpoint
-keeps enough state), `logs_from_deployment` (the four-event log read from the deployment block,
-halved while the endpoint refuses its range) and `event_filter` (the answer holds only the pool's
-four events, and which of them appear). The check reads only; the endpoint URL is never printed.
+keeps enough state), `logs_by_hash` (one block's logs by its hash), `logs_from_deployment` (the logs of
+the pool and its keystore from the deployment block, halved while the endpoint refuses its range),
+`address_filter` (the answer holds no other contract's) and `genesis` (the genesis leaf with the root
+the pool saved over it). The check reads only; the endpoint URL is never printed.
 
-## Hosting on Arbitrum Sepolia
+## Hosting for the Ethereum Sepolia pool
 
-One node serves one pool. For the Howl test deployment on Arbitrum Sepolia (chain `421614`):
+One node serves one pool. For the Howl test deployment on Ethereum Sepolia (chain `11155111`):
 
 | Variable | Value |
 |---|---|
-| `HOWL_NODE_RPC_URL` | an Arbitrum Sepolia JSON-RPC endpoint that passes `howl-node check` |
-| `HOWL_CHAIN_ID` | `421614` |
-| `HOWL_POOL` | the pool proxy of the deployment, e.g. `0x6DABb5682A62b3827eE7e0E02F1DACE896AD457a` |
-| `HOWL_DEPLOYMENT_BLOCK` | the block the pool was deployed in, e.g. `312414608` |
+| `HOWL_NODE_RPC_URL` | a Sepolia JSON-RPC endpoint that passes `howl-node check` |
+| `HOWL_CHAIN_ID` | `11155111` |
+| `HOWL_POOL` | `0x17621323035148285F78638da2E28312f92D6250` |
+| `HOWL_KEYSTORE` | `0xCE8F0E59111ee1D3439512f4f0f13E354999f2cb` |
+| `HOWL_DEPLOYMENT_BLOCK` | `12327852` |
 | `HOWL_PARAM_SET` | `2` (default) |
 | `HOWL_DATA_DIR` | the volume, `/data` by default |
 | `PORT` | `8645` by default |
@@ -232,13 +237,8 @@ deployment block.
 block, and the state of the newest `--walk-blocks` (64) blocks plus the blocks made during one step.
 A pruned endpoint serves; `howl-node check` confirms all three.
 
-**Endpoint calls**, measured on Arbitrum Sepolia at the default flags against a public endpoint: the
-cold catch-up from block 312414608 (15.5 million blocks) took 667 s and about 2,350 calls, and the
-node then followed the head for 39 minutes at 4.0 calls a second, 94% of them block headers: the
-follower reads the header of every new block to link it to the last. That is about 14,300 calls an
-hour, or 10.3 million a month; a plan sized for that serves one node. Each step there took about
-12.6 s and read the 47 or so blocks made since the one before, so the served block trails the head
-by up to that step time.
+**Endpoint calls.** Per new block near the head: its header, its logs by hash and the pool's count, with
+one read of the head per `--poll-ms`.
 
 **Sizing**, measured with 10^6 leaves on set 2 on a dense synthetic chain: a cold catch-up of 129.9 to
 135.6 s at a peak of 2.65 to 2.68 GiB resident; a restart serves again in 12.8 to 14.2 s; the
