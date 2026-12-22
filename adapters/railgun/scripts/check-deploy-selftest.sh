@@ -7,40 +7,45 @@ adapter=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 gate=$adapter/scripts/check-deploy.sh
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/check-deploy-selftest.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
-failed=0
+JOBS=${JOBS:-4}
+cases=0
 
-fresh() {
-  rm -rf "$scratch/a"
-  mkdir -p "$scratch/a/cli/src" "$scratch/a/http/src" "$scratch/a/deploy/railway" "$scratch/a/examples"
-  cp "$adapter"/Dockerfile* "$scratch/a/"
-  cp "$adapter/examples/mainnet-ppoi.toml" "$adapter/examples/sepolia-ppoi.toml" "$scratch/a/examples/"
-  cp "$adapter/cli/src/serve_production_multi.rs" "$scratch/a/cli/src/"
-  cp "$adapter/http/src/lib.rs" "$scratch/a/http/src/"
-  cp "$adapter"/deploy/railway/* "$scratch/a/deploy/railway/"
+fresh() {  # fresh <copy>
+  mkdir -p "$1/cli/src" "$1/http/src" "$1/deploy/railway" "$1/examples"
+  cp "$adapter"/Dockerfile* "$1/"
+  cp "$adapter/examples/mainnet-ppoi.toml" "$adapter/examples/sepolia-ppoi.toml" "$1/examples/"
+  cp "$adapter/cli/src/serve_production_multi.rs" "$1/cli/src/"
+  cp "$adapter/http/src/lib.rs" "$1/http/src/"
+  cp "$adapter"/deploy/railway/* "$1/deploy/railway/"
   cp "$adapter/deploy/lib.sh" "$adapter/deploy/Caddyfile" "$adapter/deploy/deploy.sh" \
-    "$adapter/deploy/howl.sh" "$adapter/deploy/howl-sepolia.env" "$adapter/deploy/check.sh" "$scratch/a/deploy/"
+    "$adapter/deploy/howl.sh" "$adapter/deploy/howl-sepolia.env" "$adapter/deploy/check.sh" "$1/deploy/"
 }
 
-run_gate() { DEPLOY_CHECK_ROOT=$scratch/a "$gate" 2>&1; }
+run_gate() { DEPLOY_CHECK_ROOT=$1 "$gate" 2>&1; }
 
-expect() {  # expect <label> <text the gate must print> <file> <sed expression>
-  local label=$1 want=$2 file=$scratch/a/$3 out
-  fresh
-  sed -i -e "$4" "$file"
-  if cmp -s "$file" "$adapter/$3"; then
-    echo "FAIL $label: the mutation changed nothing"; failed=1; return
-  fi
-  if out=$(run_gate); then
-    echo "FAIL $label: the gate passed"; failed=1
+mutate() {  # mutate <copy> <label> <text the gate must print> <file> <sed expression>
+  local copy=$1 label=$2 want=$3 file=$1/$4 out
+  fresh "$copy"
+  sed -i -e "$5" "$file"
+  if cmp -s "$file" "$adapter/$4"; then
+    echo "FAIL $label: the mutation changed nothing"
+  elif out=$(run_gate "$copy"); then
+    echo "FAIL $label: the gate passed"
   elif [[ $out != *"$want"* ]]; then
-    echo "FAIL $label: the gate failed without naming it: $out"; failed=1
+    echo "FAIL $label: the gate failed without naming it: $out"
   else
     echo "ok   $label"
   fi
 }
 
-fresh
-if out=$(run_gate); then echo "ok   clean copy passes"; else echo "FAIL clean copy: $out"; failed=1; fi
+expect() {  # expect <label> <text the gate must print> <file> <sed expression>; $JOBS at a time
+  while (($(jobs -rp | wc -l) >= JOBS)); do wait -n; done
+  cases=$((cases + 1))
+  mutate "$scratch/$cases" "$@" >"$scratch/$cases.out" &
+}
+
+fresh "$scratch/clean"
+if out=$(run_gate "$scratch/clean"); then echo "ok   clean copy passes"; else echo "FAIL clean copy: $out"; exit 1; fi
 
 expect "cargo build without --locked" "without --locked" Dockerfile.ppoi-replay 's/ --locked//'
 expect "no STOPSIGNAL" "no STOPSIGNAL SIGTERM" Dockerfile '/^STOPSIGNAL SIGTERM$/d'
@@ -124,6 +129,12 @@ expect "closed routes not refused" "no 'respond @closed 404'" deploy/howl.sh '/r
 expect "body cap dropped" "no 'max_size 2MB'" deploy/howl.sh '/max_size 2MB/d'
 expect "responses buffered" "no 'flush_interval -1'" deploy/howl.sh '/flush_interval -1/d'
 expect "second node with swap" "without --memory 1g" deploy/howl.sh 's/ --memory-swap 1g//'
+expect "second node left down by a Docker restart" "without --restart unless-stopped" deploy/howl.sh \
+  's/--restart unless-stopped/--restart on-failure:5/'
+# shellcheck disable=SC2016
+expect "second node serves behind a stuck endpoint" "head-stall-secs 300" deploy/howl.sh \
+  's/ --head-stall-secs "$HEAD_STALL_SECS"//'
+expect "second node restarting for ever" "waits on a node that keeps ending" deploy/howl.sh 's/ >= 3))/ >= 99))/'
 expect "second node with a writable root" "without --read-only" deploy/howl.sh 's/--read-only //'
 expect "second node keeps capabilities" "without --cap-drop ALL" deploy/howl.sh 's/--cap-drop ALL //'
 # shellcheck disable=SC2016
@@ -137,4 +148,10 @@ expect "remove leaves the host in the proxy" "does not give the first site's con
 expect "remove deletes the volume" "deletes the volume unasked" deploy/howl.sh \
   's/^  if ((delete_data)) \&\&/  if/'
 
+wait
+failed=0
+for ((i = 1; i <= cases; i++)); do
+  cat "$scratch/$i.out"
+  grep -q '^ok ' "$scratch/$i.out" || failed=1
+done
 exit $failed

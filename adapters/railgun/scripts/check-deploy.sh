@@ -208,7 +208,7 @@ case "$1 ${2:-}" in
   "run -d") echo "$*" >"$FAKE/up/$4" ;;
   "inspect "*)
     [[ -f $FAKE/up/$last ]] || exit 1
-    case $* in *Running*) echo true ;; *Status*) echo running ;; esac ;;
+    case $* in *Running*) echo true ;; *Status*) echo running ;; *RestartCount*) cat "$FAKE/restarts" ;; esac ;;
   "rm "*) rm "$FAKE/up/$last" ;;
   "exec "*)
     case $* in
@@ -230,6 +230,7 @@ EOF
   chmod +x "$fake/bin"/*
   export FAKE=$fake XDG_CONFIG_HOME=$fake/config PATH=$fake/bin:$PATH
   printf 200 >"$fake/howl_code"
+  echo 0 >"$fake/restarts"
   etc=$fake/config/raven units=$fake/config/systemd/user live=$fake/config/raven/raven-Caddyfile
   image=sha256:$(printf '0%.0s' {1..64})
   first() {
@@ -252,6 +253,12 @@ EOF
   printf 503 >"$fake/howl_code"
   ! second >/dev/null || bad "howl.sh reports a node that is not ready as installed"
   cmp -s "$live" "$fake/alone" || bad "howl.sh publishes a node that is not ready"
+  echo 3 >"$fake/restarts"
+  : >"$fake/calls"
+  ! out=$(second --wait 3) || bad "howl.sh reports a node that keeps ending as installed"
+  [[ $out == *"keeps ending"* ]] || bad "howl.sh waits on a node that keeps ending: $out"
+  grep -q '^docker stop howl-node$' <(tail -n 1 "$fake/calls") || bad "howl.sh leaves a node that keeps ending running"
+  echo 0 >"$fake/restarts"
   printf 200 >"$fake/howl_code"
 
   : >"$fake/calls"
@@ -271,7 +278,8 @@ method GET POST OPTIONS
 path /howl/v1/params /howl/v1/session /howl/v1/notes /howl/v1/logs /howl/v1/ready /howl/v1/health
 }" ]] || bad "the second site's public routes are not exactly the wallet's: $routes"
   for flag in '--user 1500:1500' '--read-only' '--cap-drop ALL' '--security-opt no-new-privileges' \
-    '--memory 1g --memory-swap 1g' '--restart on-failure' '--log-opt max-size=' '--volume howl-data:/data'; do
+    '--memory 1g --memory-swap 1g' '--restart unless-stopped' '--log-opt max-size=' '--volume howl-data:/data' \
+    "$image --head-stall-secs 300"; do
     grep -qF -- "$flag" "$fake/up/howl-node" || bad "howl.sh runs its container without $flag"
   done
 

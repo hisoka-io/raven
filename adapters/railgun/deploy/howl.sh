@@ -4,6 +4,9 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=adapters/railgun/deploy/lib.sh
 . "$here/lib.sh"
 
+# Sepolia makes a block every 12 s; a missed one doubles the gap.
+HEAD_STALL_SECS=300
+
 usage() {
   cat <<EOF
 Usage:
@@ -15,7 +18,10 @@ Runs one Howl node (testnet) beside a node deploy.sh installed, behind the same 
 
 Node       container NAME-node as uid 1500, read-only root, volume NAME-data (table and key
            material), port 127.0.0.1:PORT only, 1 GiB of memory with no swap, restart
-           on-failure:5. Run it again with a new image to upgrade: the volume is kept.
+           unless-stopped: it ends on a disk error and starts again from what the disk holds,
+           and a restart of Docker alone brings it back. Not ready while its endpoint's newest
+           block stands still for ${HEAD_STALL_SECS} s. Run it again with a new image to upgrade:
+           the volume is kept.
 Proxy      once the node is ready, HOST is written to PROXY-sites and Caddy takes the new config
            on a signal, with no restart. deploy.sh serves the same directory, so a later run of
            either script keeps both hosts. A config Caddy refuses changes nothing. HOST needs an
@@ -167,10 +173,10 @@ docker run -d --name "$node" \
   --read-only --tmpfs /tmp:size=64m \
   --cap-drop ALL --security-opt no-new-privileges \
   --memory 1g --memory-swap 1g \
-  --restart on-failure:5 \
+  --restart unless-stopped \
   --stop-signal SIGTERM --stop-timeout "$STOP_TIMEOUT" \
   --log-opt max-size=50m --log-opt max-file=5 \
-  "$image" >/dev/null
+  "$image" --head-stall-secs "$HEAD_STALL_SECS" >/dev/null
 
 say "systemd units in $unit_dir"
 install_units "$name" "$port" "$node" \
@@ -182,6 +188,11 @@ until [[ $(curl -s -m 5 -o /dev/null -w '%{http_code}' "$base/ready") == 200 ]];
   if [[ $status == exited || $status == dead || $status == missing ]]; then
     docker logs --tail 20 "$node" >&2 || true
     die "$node stopped ($status); the proxy was not changed"
+  fi
+  if (($(docker inspect -f '{{.RestartCount}}' "$node" 2>/dev/null || echo 0) >= 3)); then
+    docker logs --tail 20 "$node" >&2 || true
+    docker stop "$node" >/dev/null
+    die "$node keeps ending and was stopped; the proxy was not changed"
   fi
   ((SECONDS - started < wait_secs)) || die "$node is not ready after $wait_secs s; it keeps running \
 and the proxy was not changed. Run this again once $base/ready answers 200"
