@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 // Compares a node's public list with eth_getLogs, and rows it answers privately with the same logs.
 //
-//   compare-logs.mjs --node <url> --rpc <an endpoint other than the node's> --pool 0x.. --keystore 0x.. --from <block> [--rows 3|all]
+//   compare-logs.mjs --node <url> --rpc <an endpoint other than the node's> --pool 0x.. --keystore 0x.. --from <block> [--rows 3|all] [--behind 25]
 //
 // Every log of the pool, its keystore and the contracts the pool names, from <block> to the block the
 // list ends at, must be in the list word for word, in order, and nothing else; every hash the list gives
 // in place of sealed words must be of the chain's; the notes read privately must complete their logs to
-// the chain's; the leaf count must be the pool's. Prints PASS or FAIL and exits 0 or 1.
+// the chain's; the leaf count must be the pool's; and the list must end at most --behind blocks below
+// the endpoint's newest. Prints PASS or FAIL and exits 0 or 1, or prints NO VERDICT and exits 2 when the
+// endpoint did not answer: that says nothing about the node.
 import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
 
 const { values: args } = parseArgs({
-  options: Object.fromEntries(["node", "rpc", "pool", "keystore", "from", "rows"].map((name) => [name, { type: "string" }])),
+  options: Object.fromEntries(["node", "rpc", "pool", "keystore", "from", "rows", "behind"].map((name) => [name, { type: "string" }])),
 });
 const { RavenHistorySource } = await import(process.env.RAVEN_SDK ?? new URL("../sdk/dist/index.js", import.meta.url).href);
 const wasm = await import(process.env.RAVEN_WASM ?? new URL("../client-wasm/pkg-node/howl_client_wasm.js", import.meta.url).href);
@@ -28,15 +30,37 @@ const hex = (n) => `0x${n.toString(16)}`;
 const [pool, keystore] = [args.pool.toLowerCase(), args.keystore.toLowerCase()];
 const from = Number(args.from);
 
+class EndpointError extends Error {}
+process.on("uncaughtException", (e) => {
+  const mine = e instanceof EndpointError || e.cause instanceof EndpointError;
+  console.log(mine ? `NO VERDICT compare-logs: the endpoint: ${e.message}` : `FAIL compare-logs: ${e.message}`);
+  process.exit(mine ? 2 : 1);
+});
+
 async function rpc(method, ...params) {
-  const response = await fetch(args.rpc, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-  });
-  const { result, error } = await response.json();
-  if (error) throw new Error(`${method}: ${error.message}`);
-  return result;
+  try {
+    const response = await fetch(args.rpc, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const { result, error } = await response.json();
+    if (error) throw new Error(error.message);
+    return result;
+  } catch (e) {
+    throw new EndpointError(`${method}: ${e.message}`);
+  }
+}
+
+/** The endpoint's block `number`, waited for: it may be a few seconds behind the node's endpoint. */
+async function blockAt(number) {
+  for (const until = Date.now() + 20_000; Date.now() < until; ) {
+    const header = await rpc("eth_getBlockByNumber", hex(number), false);
+    if (header) return header;
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+  }
+  throw new EndpointError(`block ${number} is not there yet`);
 }
 
 let span = 40_000;
@@ -81,6 +105,7 @@ const { block } = await source.read({
   async build(logs, toBlock) {
     if (chain === undefined) {
       ({ blockHash, seals } = logs);
+      await blockAt(toBlock);
       const known = await chainLogs([pool, keystore], toBlock);
       const named = new Set();
       for (const { address, topics, data } of known) {
@@ -111,9 +136,11 @@ const { block } = await source.read({
 });
 source.close();
 
-const header = await rpc("eth_getBlockByNumber", hex(block), false);
-expect(header?.hash === blockHash, `block ${block} is ${header?.hash} on the chain and ${blockHash} in the list`);
-const count = Number(await rpc("eth_call", { to: pool, data: NEXT_LEAF_INDEX }, { blockHash: header?.hash }));
+const newest = Number(await rpc("eth_blockNumber"));
+expect(newest - block <= Number(args.behind ?? 25), `the list ends at block ${block} and the chain is at ${newest}`);
+const header = await blockAt(block);
+expect(header.hash === blockHash, `block ${block} is ${header.hash} on the chain and ${blockHash} in the list`);
+const count = Number(await rpc("eth_call", { to: pool, data: NEXT_LEAF_INDEX }, { blockHash: header.hash }));
 const listed = publicLogs.filter((l) => l.address === pool && SEALED[l.topics[0]]).length + 1;
 expect(count === listed, `the pool holds ${count} leaves and the list ${listed}`);
 expect(chain.length === publicLogs.length, `the chain has ${chain.length} logs and the list ${publicLogs.length}`);
