@@ -88,8 +88,12 @@ step_list() {
   # A fork that lacks the wallet's second path, longer than the chain it replaces.
   swap_chain "$LOCAL_RUN/fork.json" && cast rpc --rpc-url "http://127.0.0.1:$PORT" anvil_mine 0x100 >/dev/null &&
     caught_up && compare --rows all && grep -q reorganised "$OUT/node.log" || return
-  # Back to the first chain, which is shorter again, and through a restart.
-  swap_chain "$LOCAL_RUN/full.json" && caught_up && compare || return
+  # Back to the first chain, and through a restart. Until it has outgrown the fork the node cannot tell it from
+  # an endpoint behind, and is not ready.
+  swap_chain "$LOCAL_RUN/full.json" || return
+  sleep 3
+  if [[ "$(curl -s "http://127.0.0.1:$((PORT + 1))/howl/v1/ready")" == ready\ *head=183 ]]; then echo "ready on a shorter chain"; return 1; fi
+  cast rpc --rpc-url "http://127.0.0.1:$PORT" anvil_mine 0x200 >/dev/null && caught_up && compare || return
   kill "$NODE"; wait "$NODE" 2>/dev/null
   node && caught_up && compare || return
   # The comparison can fail: a node whose endpoint leaves out one keystore log.

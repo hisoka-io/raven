@@ -51,7 +51,7 @@ default). The bounds of a public node are under [Serving in public](#serving-in-
 
 A log read starts at one block and doubles while it holds less than half of one table batch. When the
 endpoint refuses a read (a block-range or result cap, a timeout) or its answer passes 32 MiB, the
-read is halved and asked again at once, so `--max-range` needs no tuning to the endpoint's limits; a
+read is halved and asked again at once; a refusal for the rate of calls is waited out at the same size. So `--max-range` needs no tuning to the endpoint's limits; a
 lower value only saves the refused reads on an endpoint with a small range cap.
 
 The node serves each block as soon as it is read, and every answer names that block. When the chain
@@ -64,9 +64,13 @@ the walk it also reads the header of every
 block it takes in and that block's logs by its hash, and applies the read only when the headers link to
 each other and to the node's newest block; a read that spans a reorganisation is dropped and read
 again. A leaf whose logged root the node's rows cannot reproduce takes the node back one recorded
-block further. A newest block the endpoint does not know is waited for a few polls while the
-endpoint's head block is one the node read; a head block the node did not read is a shorter chain,
-followed at once.
+block further. A block the endpoint does not know is waited for, because a replica behind or
+one still syncing answers the same; only another block in its place, or at the endpoint's own head, takes
+the node back. While it waits it is not at the head, and stops being ready once the stale bound passes. A
+local chain reset to fewer blocks is followed once it outgrows the one before.
+
+The node ends, with an error, when the endpoint serves another chain at the start and when its own disk
+fails: started again, it goes on from what the disk holds. Run it under a restart policy.
 
 The table is durable; the list is held in memory. After a start the node reads the list back from the
 chain, checks that its leaves are the table's, and then serves both.
