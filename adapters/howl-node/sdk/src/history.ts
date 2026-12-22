@@ -60,6 +60,18 @@ export interface RavenHistoryOptions {
   readonly openedRows?: readonly OpenedRow[];
 }
 
+/** One load per module, whichever source asks first: a second one would replace the instance the first's clients live in. */
+const loads = new WeakMap<HowlWebWasm, Promise<unknown>>();
+function loaded(wasm: HowlWebWasm, bytes: NonNullable<RavenHistoryOptions["wasmBytes"]>): Promise<unknown> {
+  let load = loads.get(wasm);
+  if (load === undefined) {
+    load = wasm.default({ module_or_path: bytes });
+    loads.set(wasm, load);
+    load.catch(() => loads.delete(wasm));
+  }
+  return load;
+}
+
 /**
  * The pool's history from a Raven node: its public list of logs, and the private rows that the
  * wallet's own restore names. Reads run one at a time, in call order. A `HistorySource` for any
@@ -74,7 +86,6 @@ export class RavenHistorySource {
   readonly #plans = new Map<string, { notes: readonly ListedNote[]; targets: Uint32Array; slots: Uint32Array }>();
   /** Notes in the list when a private read last ran. */
   #readAt = 0;
-  #loaded: Promise<unknown> | null = null;
   #list: LogList | null = null;
   #params: Uint8Array | null = null;
   #session: HowlClientHandle | null = null;
@@ -126,9 +137,10 @@ export class RavenHistorySource {
   }
 
   #forget(): void {
-    this.#session?.free();
+    const session = this.#session;
     this.#session = null;
     this.#params = null;
+    session?.free();
   }
 
   async #read<H, R extends Restored>(ask: Ask<H, R>, stop: AbortSignal): Promise<Served<H, R>> {
@@ -259,7 +271,7 @@ export class RavenHistorySource {
     const params = (this.#params ??= accepted(await this.#ask(PARAMS, stop)));
     const { wasm, wasmBytes, keyMode } = this.#options;
     if (wasmBytes !== undefined) {
-      await (this.#loaded ??= (wasm as HowlWebWasm).default({ module_or_path: wasmBytes }));
+      await loaded(wasm as HowlWebWasm, wasmBytes);
     }
     const client = protocol("params", () => new wasm.HowlClient(params));
     if (keyMode === "inline" || performance.now() < this.#noSeatUntil) return client;

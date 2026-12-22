@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { HowlError, type Exchange, type OpenedRow } from "../src/index.js";
-import { alive } from "./helpers/fakeNode.js";
+import { alive, fakeWasm } from "./helpers/fakeNode.js";
 import { NODE_URL, POOL, recordedNode, sourceOver, toyWallet } from "./helpers/toyWallet.js";
 import { chainLogs, recorded, sealedWords } from "./helpers/vectors.js";
 
@@ -276,4 +276,40 @@ it("close ends a read under way, and a later read starts afresh", async () => {
   await expect(reading).rejects.toBeInstanceOf(HowlError);
   hang = false;
   expect((await source.read(toyWallet([[1]]).ask)).restored.opened).toEqual([1]);
+});
+
+it("loads the wasm once for sources that start together, and again after a load that failed", async () => {
+  let loads = 0;
+  const web = {
+    ...fakeWasm,
+    default: async () => {
+      if (++loads === 1) throw new Error("no memory");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    },
+  };
+  const node = recordedNode();
+  const open = () => sourceOver(node, { wasm: web, wasmBytes: new Uint8Array(1) });
+  await expect(open().read(toyWallet([[1]]).ask)).rejects.toThrow("no memory");
+  const both = await Promise.all([open(), open()].map((source) => source.read(toyWallet([[1]]).ask)));
+  expect(both.map(({ restored }) => restored.opened)).toEqual([[1], [1]]);
+  expect(loads).toBe(2);
+});
+
+it("reads on with a new key after a close whose client would not be freed", async () => {
+  let stuck = true;
+  class Client extends fakeWasm.HowlClient {
+    override free(): void {
+      if (stuck) throw new Error("still borrowed");
+      super.free();
+    }
+  }
+  const node = recordedNode();
+  const source = sourceOver(node, { wasm: { HowlClient: Client } });
+  await source.read(toyWallet([[1]]).ask);
+  source.close();
+  await new Promise((resolve) => setTimeout(resolve));
+  stuck = false;
+  const { restored } = await source.read(toyWallet([[1], [2]]).ask);
+  expect(restored.opened).toEqual([1, 2]);
+  expect(node.routes().filter((route) => route === "session")).toHaveLength(2);
 });

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0-alpha.3
+
+- Sources that start together in one page load the `-web` build once and share it.
+- `close()` always leaves a source ready for its next read, with a new key.
+
 ## 0.1.0-alpha.2
 
 This release reads the pool that runs on Sepolia, and pairs with a node that serves its log list
