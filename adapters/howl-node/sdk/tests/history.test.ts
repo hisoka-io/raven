@@ -164,12 +164,21 @@ it("runs two reads one after the other over one list and one session", async () 
   expect((await next).restored.opened).toEqual([1]);
 });
 
-it("reads more rows than one batch holds in several", async () => {
-  const node = recordedNode();
+it("reads many rows in requests a mixnet exit takes, with the key in them or not", async () => {
   const all = Array.from({ length: 19 }, (_, i) => i + 1);
-  const { restored } = await sourceOver(node).read(toyWallet([all]).ask);
-  expect(restored.opened).toEqual(all);
-  expect(node.batches.map((rows) => rows.length)).toEqual([16, 4]);
+  for (const [keyMode, sizes] of [
+    ["session", [8, 8, 4]],
+    ["inline", [4, 4, 4, 4, 4]],
+  ] as const) {
+    const node = recordedNode();
+    const up: number[] = [];
+    const source = sourceOver(node, { keyMode, onExchange: (e) => up.push(e.bytesUp) });
+    const { restored } = await source.read(toyWallet([all]).ask);
+    expect(restored.opened).toEqual(all);
+    expect(node.batches.map((rows) => rows.length)).toEqual(sizes);
+    // 64 KiB with the request's line and headers
+    expect(Math.max(...up)).toBe(keyMode === "session" ? 59_695 : 45_241);
+  }
 });
 
 it("opens a new session when the node lost the old one, for the same rows", async () => {

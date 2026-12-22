@@ -1,6 +1,6 @@
 {
   "name": "@hisoka-io/raven-howl-client",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.4",
   "description": "A Howl wallet's history from a Raven node: the pool's public logs, and the rows of its own notes read privately.",
   "repository": {
     "type": "git",

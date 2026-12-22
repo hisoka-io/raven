@@ -97,7 +97,8 @@ wallet's own RPC knows as `minBlock` to hold the node to it.
 |---|---:|
 | Session key, once per session | 15,398 up |
 | Private read of up to 4 rows, one at least whenever the list grew | 29,855 up, 36,914 down |
-| Private read of 16 rows | 119,375 up, 147,458 down |
+| Private read of 5 to 8 rows, the most one asks for | 59,695 up, 73,762 down |
+| Private read of up to 4 rows with the key in it, the most then | 45,241 up, 36,914 down |
 
 ## Develop
 

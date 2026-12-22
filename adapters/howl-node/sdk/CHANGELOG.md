@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0-alpha.4
+
+- One private read asks for at most 8 rows, or 4 with the key in the request, so each fits the 64 KiB
+  a mixnet exit takes. More rows are read in several requests.
+
 ## 0.1.0-alpha.3
 
 - Sources that start together in one page load the `-web` build once and share it.

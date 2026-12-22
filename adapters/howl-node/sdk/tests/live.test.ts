@@ -56,10 +56,10 @@ describe.skipIf(NODE_BIN === "")("against a running node", () => {
     }
     const paid = seen.filter((e) => e.route === "/howl/v1/notes");
     expect(paid.every((e) => e.status === 200)).toBe(true);
-    // only the rows after the first read: at most 16 a batch, by handle on set 2
+    // only the rows after the first read: at most 8 a batch, by handle on set 2
     const fresh = leaves(liveRun.head).length - leaves(HALF).length;
     expect(fresh).toBeGreaterThan(0);
-    expect((paid[0]!.bytesUp - 15) / 7_460).toBeLessThanOrEqual(16);
+    expect((paid[0]!.bytesUp - 15) / 7_460).toBeLessThanOrEqual(8);
     expect((paid[0]!.bytesDown - 66) / 9_212).toBe((paid[0]!.bytesUp - 15) / 7_460);
   });
 });

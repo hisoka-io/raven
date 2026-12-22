@@ -8,7 +8,12 @@ const PARAMS = "/howl/v1/params";
 const SESSION = "/howl/v1/session";
 const NOTES = "/howl/v1/notes";
 const CELL_BYTES = 256;
-const LADDER_CAP = 16;
+/**
+ * Rows one read asks for at most, by handle and with the key in the request. A mixnet exit takes
+ * 65,536 bytes a request, headers included: these make 59,695 and 45,241.
+ */
+const MAX_ROWS = 8;
+const MAX_ROWS_WITH_KEY = 4;
 /** Rows every private read asks for at least. */
 const MIN_ROWS = 4;
 const MIN_RETRY_MS = 100;
@@ -213,27 +218,29 @@ export class RavenHistorySource {
       if (note === undefined) throw new HowlError("Protocol", "the restore named a note the list does not hold");
       return note;
     });
-    for (let from = 0; from === 0 || from < wanted.length; from += LADDER_CAP) {
-      const batch = wanted.slice(from, from + LADDER_CAP);
-      const { notes, cells } = await this.#readBatch(batch, list, stop);
+    let left = wanted;
+    do {
+      const { asked, notes, cells } = await this.#readBatch(left, list, stop);
+      left = left.slice(asked);
       const rows = await Promise.all(
         notes.map((note, i) => openRow(cells.subarray(i * CELL_BYTES, (i + 1) * CELL_BYTES), note)),
       );
-      for (const row of rows.slice(0, batch.length)) this.#rows.set(row.leafIndex, row);
-    }
+      for (const row of rows.slice(0, asked)) this.#rows.set(row.leafIndex, row);
+    } while (left.length > 0);
     this.#readAt = list.notes.length;
   }
 
-  /** The cells of `wanted`, and after them of notes picked at random up to the least a read asks for. */
+  /** The cells of the first `asked` of `left`, and after them of notes picked at random up to the least a read asks for. */
   async #readBatch(
-    wanted: readonly ListedNote[],
+    left: readonly ListedNote[],
     list: LogList,
     stop: AbortSignal,
-  ): Promise<{ notes: readonly ListedNote[]; cells: Uint8Array }> {
-    const key = wanted.map((note) => note.leafIndex).join();
+  ): Promise<{ asked: number; notes: readonly ListedNote[]; cells: Uint8Array }> {
     const leafCount = list.notes.length + 1;
     for (let renewed = false; ; renewed = true) {
       const client = await this.#client(stop);
+      const wanted = left.slice(0, client === this.#session ? MAX_ROWS : MAX_ROWS_WITH_KEY);
+      const key = wanted.map((note) => note.leafIndex).join();
       try {
         const held = this.#plans.get(key);
         const plan = held?.targets.every((target) => target < leafCount) ? held : undefined;
@@ -255,7 +262,7 @@ export class RavenHistorySource {
           const body = accepted(answer);
           const cells = protocol("rows", () => client.openNotes(batch, body));
           this.#plans.delete(key);
-          return { notes, cells };
+          return { asked: wanted.length, notes, cells };
         } finally {
           batch.free();
         }
