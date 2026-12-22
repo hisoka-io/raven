@@ -36,6 +36,10 @@ fn keystore(run: &Run) -> [u8; 20] {
 
 impl Node {
     fn open(dir: &std::path::Path, run: &Run, chain: FakeChain) -> Self {
+        Self::walking(dir, run, chain, howl_node::follow::WALK_BLOCKS)
+    }
+
+    fn walking(dir: &std::path::Path, run: &Run, chain: FakeChain, walk_blocks: u64) -> Self {
         let config = NodeConfig {
             data_dir: dir.to_path_buf(),
             chain_id: run.config.chain_id,
@@ -50,7 +54,11 @@ impl Node {
             param_set: howl_wire::PARAM_SET_D2048_CELL256_P16,
             seed: None,
         };
-        let (follower, engine) = howl_node::open(&config, chain).expect("open");
+        let tuning = howl_node::Tuning {
+            walk_blocks,
+            ..howl_node::Tuning::default()
+        };
+        let (follower, engine) = howl_node::open_with(&config, chain, tuning).expect("open");
         let http = Http(router(Served::new(Arc::clone(&engine), 2)));
         Self {
             follower,
@@ -463,6 +471,11 @@ async fn an_endpoint_that_refuses_most_calls_is_followed_and_read_back() {
         let mut refused = 0;
         for steps in 0.. {
             assert!(steps < 100, "{start}: not at the head after {steps} steps");
+            // A while in which nothing is answered costs nothing already read.
+            chain.allow_calls(0);
+            for _ in 0..20 {
+                assert!(node.follower.step().await.is_err());
+            }
             chain.allow_calls(20);
             match node.follower.step().await {
                 Ok(step) => {
@@ -478,6 +491,136 @@ async fn an_endpoint_that_refuses_most_calls_is_followed_and_read_back() {
         assert!(refused > 0, "{start}: no call was refused");
         assert_eq!(node.list().await, expected(&run, &run.logs), "{start}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_answer_at_the_tip_is_read_again_after_a_refused_call() {
+    let run = Run::live();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chain = fake(&run, run.head);
+    let mut node = Node::open(dir.path(), &run, chain.clone());
+    node.catch_up().await;
+    let tip = run.head + 1;
+    let quiet = quiet_log(&run, keystore(&run), tip);
+    chain.add_logs(vec![quiet.clone()]);
+    chain.set_head(tip);
+    chain.answer_empty_once(tip);
+    // The table's last block, the head, the tip's header and its logs; the count is refused.
+    chain.allow_calls(4);
+    let step = node.follower.step().await;
+    assert!(matches!(step, Err(FollowError::Chain(_))), "{step:?}");
+    chain.allow_all_calls();
+    node.catch_up().await;
+    let logs = [run.logs.clone(), vec![quiet]].concat();
+    assert_eq!(node.list().await, expected(&run, &logs));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_that_failed_its_check_is_read_again_whatever_ended_the_step() {
+    let run = Run::live();
+    let mut noted: Vec<u64> = run
+        .logs
+        .iter()
+        .filter(|log| log.address == run.config.pool && howl_indexer::inserts_leaf(log))
+        .map(|log| log.block_number)
+        .collect();
+    noted.dedup();
+    let skipped = noted[noted.len() - 3];
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chain = fake(&run, run.config.deployment_block);
+    let mut node = Node::open(dir.path(), &run, chain.clone());
+    // A block at a time, so the next step reads all that is left.
+    for head in run.config.deployment_block..skipped {
+        chain.set_head(head);
+        node.catch_up().await;
+    }
+    chain.set_head(run.head);
+    chain.answer_empty_once(skipped);
+    // The table's last block, the head, two calls a block and the count; the next is refused.
+    let blocks = usize::try_from(run.head - skipped + 1).expect("blocks");
+    assert!(blocks <= 40, "more than one read");
+    chain.allow_calls(2 + 2 * blocks + 1);
+    let step = node.follower.step().await;
+    assert!(matches!(step, Err(FollowError::Chain(_))), "{step:?}");
+    chain.allow_all_calls();
+    let steps = node.catch_up().await;
+    assert!(
+        !steps.iter().any(|s| matches!(s, Step::Rewound { .. })),
+        "{steps:?}"
+    );
+    assert_eq!(node.list().await, expected(&run, &run.logs));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_read_back_short_of_a_note_once_leaves_the_table_as_it_is() {
+    let run = Run::live();
+    let noted = run
+        .logs
+        .iter()
+        .rfind(|log| {
+            log.address == run.config.pool
+                && howl_indexer::inserts_leaf(log)
+                && log.block_number + 10 < run.head
+        })
+        .expect("a note")
+        .block_number;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chain = fake(&run, run.head);
+    // Walked from its first block on, so no range read comes between the two reads of the list.
+    let mut node = Node::walking(dir.path(), &run, chain.clone(), 1_000);
+    node.catch_up().await;
+    drop(node);
+    chain.answer_empty_once(noted);
+    let mut node = Node::walking(dir.path(), &run, chain, 1_000);
+    let steps = node.catch_up().await;
+    assert!(steps.contains(&Step::Moved), "never short: {steps:?}");
+    assert!(
+        !steps.iter().any(|s| matches!(s, Step::Rewound { .. })),
+        "{steps:?}"
+    );
+    assert_eq!(node.list().await, expected(&run, &run.logs));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_behind_now_and_then_does_not_keep_the_node_from_the_head() {
+    let run = Run::live();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chain = fake(&run, run.head);
+    let mut node = Node::open(dir.path(), &run, chain.clone());
+    for steps in 1.. {
+        assert!(steps < 200, "not at the head after {steps} steps");
+        chain.allow_calls(20);
+        chain.lag_headers(u64::from(steps % 3 == 0));
+        match node.follower.step().await {
+            Ok(step) => {
+                howl_node::publish(&node.follower, &node.engine, &step).expect("publish");
+                if matches!(step, Step::Idle { .. }) {
+                    break;
+                }
+            }
+            Err(FollowError::Chain(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert_eq!(node.list().await, expected(&run, &run.logs));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_missing_below_the_head_is_waited_for() {
+    let run = Run::live();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chain = fake(&run, run.head);
+    let mut node = Node::open(dir.path(), &run, chain.clone());
+    node.catch_up().await;
+    chain.lag_headers(1);
+    let step = node.step().await;
+    assert!(matches!(step, Step::Moved), "{step:?}");
+    chain.lag_headers(0);
+    let steps = node.catch_up().await;
+    assert!(
+        !steps.iter().any(|s| matches!(s, Step::Rewound { .. })),
+        "{steps:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

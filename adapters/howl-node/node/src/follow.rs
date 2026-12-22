@@ -40,8 +40,10 @@
 //! block, and the range then stays at the size that answered for [`HOLD_READS`] reads. What one
 //! read holds is thus bounded by the source's answer limit, not by the range times the density.
 //! A walk takes two calls a block, and an endpoint that limits its callers may refuse one before
-//! the last: the blocks walked are kept by hash while steps fail on chain calls alone, so the next
-//! step walks on from the refused call.
+//! the last, or answer from a replica behind: the blocks walked are kept by hash until a step gets
+//! past them or their logs fail a check, so the next step walks on from there. The logs of the
+//! walk's newest [`REREAD_BLOCKS`] blocks are not kept: a replica may hold a block before it has
+//! indexed the block's logs, and no count tells of a keystore log it left out.
 //!
 //! The same reads feed the public list ([`crate::list`]): every log of the pool, its keystore and
 //! the contracts the pool names. When a read names a new contract, that contract's logs are read
@@ -156,6 +158,9 @@ pub const WALK_BLOCKS: u64 = 64;
 /// answered.
 pub const HOLD_READS: u32 = 8;
 
+/// Newest blocks of a walk whose logs the next step reads again when the walk did not end.
+pub const REREAD_BLOCKS: u64 = 4;
+
 /// Hashes of read blocks kept to tell a replica behind from a chain that replaced them.
 const RECENT_BLOCKS: usize = 256;
 
@@ -198,12 +203,23 @@ struct Missing {
     through: u64,
 }
 
-/// What walks read since the last step that did not fail on a chain call. A block's hash fixes its
-/// parent and its logs.
+/// What walks that did not end have read. A block's hash fixes its parent and its logs.
 #[derive(Debug, Default)]
 struct Walked {
+    /// The newest block a walk was to read.
+    newest: u64,
     parents: BTreeMap<[u8; 32], [u8; 32]>,
-    logs: BTreeMap<LogsOf, Vec<BlockLog>>,
+    /// The logs with their block's number.
+    logs: BTreeMap<LogsOf, (u64, Vec<BlockLog>)>,
+}
+
+impl Walked {
+    /// Forget the logs of the newest blocks.
+    fn forget_newest(&mut self) {
+        let newest = self.newest;
+        self.logs
+            .retain(|_, (number, _)| number.saturating_add(REREAD_BLOCKS) <= newest);
+    }
 }
 
 /// A block's hash and the addresses its logs were asked for.
@@ -330,9 +346,11 @@ impl<C: Chain> Follower<C> {
     /// [`FollowError`]; the table and the follower stay where they were.
     pub async fn step(&mut self) -> Result<Step, FollowError> {
         let step = self.advance().await;
+        let unended = matches!(step, Ok(Step::Moved) | Err(FollowError::Chain(_)));
         let held = self.walked.parents.len() as u64;
-        if !matches!(step, Err(FollowError::Chain(_))) || held > self.walk_blocks.saturating_mul(4)
-        {
+        if unended && held <= self.walk_blocks.saturating_mul(4) {
+            self.walked.forget_newest();
+        } else {
             self.walked = Walked::default();
         }
         step
@@ -406,6 +424,7 @@ impl<C: Chain> Follower<C> {
             Ok(batch) => batch,
             Err(e) => {
                 self.reset()?;
+                self.walked = Walked::default();
                 // Logs past a leaf the table never got: the chain holds more than the read gave.
                 let gap = match &e {
                     IndexError::LeafOutOfOrder {
@@ -571,6 +590,7 @@ impl<C: Chain> Follower<C> {
         let Some(last) = self.chain.header(to).await? else {
             return Ok(Err(Step::Moved));
         };
+        self.walked.newest = self.walked.newest.max(to);
         self.walked.parents.insert(last.hash, last.parent);
         let mut hashes = Vec::new();
         let mut hash = last.hash;
@@ -667,6 +687,7 @@ impl<C: Chain> Follower<C> {
                 }
             }
         }
+        self.walked.newest = self.walked.newest.max(to);
         let mut out = Vec::new();
         let mut expected = hash;
         for number in (from..=to).rev() {
@@ -708,7 +729,7 @@ impl<C: Chain> Follower<C> {
         hash: [u8; 32],
     ) -> Result<Option<Vec<BlockLog>>, ChainError> {
         let key = (hash, addresses.to_vec());
-        if let Some(logs) = self.walked.logs.get(&key) {
+        if let Some((_, logs)) = self.walked.logs.get(&key) {
             return Ok(Some(logs.clone()));
         }
         let read = self.chain.block_logs(addresses, hash).await?;
@@ -718,7 +739,7 @@ impl<C: Chain> Follower<C> {
         if !placed {
             return Ok(None);
         }
-        self.walked.logs.insert(key, read.clone());
+        self.walked.logs.insert(key, (number, read.clone()));
         Ok(Some(read))
     }
 
@@ -767,6 +788,7 @@ impl<C: Chain> Follower<C> {
             self.list_refused = false;
             return Ok(Step::Listed { block, done: true });
         }
+        self.walked = Walked::default();
         // Once may be a read that dropped a log; twice is the table disagreeing with the chain.
         if std::mem::replace(&mut self.list_refused, true) {
             tracing::warn!("the chain's logs do not give the table's leaves; indexing again");
@@ -836,7 +858,9 @@ impl<C: Chain> Follower<C> {
     /// Go back to the newest mark the chain still has, when the newest one is gone. A newest
     /// block missing above a head that is still the table's own is waited for [`LAG_STEPS`]
     /// steps: a load-balanced endpoint may answer from a replica behind the one the table was
-    /// read from, and that looks the same as a chain cut back with nothing added yet.
+    /// read from, and that looks the same as a chain cut back with nothing added yet. So is a block
+    /// missing at or below the head: a chain holds every block up to its head, so two replicas
+    /// answered.
     async fn reorganised(&mut self) -> Result<Option<Step>, FollowError> {
         let marks: Vec<Mark> = self.store.marks().to_vec();
         let Some(newest) = marks.last() else {
@@ -850,7 +874,7 @@ impl<C: Chain> Follower<C> {
             Some(_) => {}
             None if self.lagged < LAG_STEPS => {
                 let head = self.chain.head().await?;
-                if head < newest.block && self.is_prefix(&marks, head).await? {
+                if head >= newest.block || self.is_prefix(&marks, head).await? {
                     self.lagged += 1;
                     return Ok(Some(Step::Moved));
                 }

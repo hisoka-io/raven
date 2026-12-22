@@ -146,6 +146,10 @@ struct Inner {
     range_reads: usize,
     /// Calls answered before every other is refused, as by an endpoint that limits their rate.
     calls_left: Option<usize>,
+    /// Headers are answered by a replica this many blocks behind the head.
+    header_lag: u64,
+    /// The next read by hash of the pool's logs in this block answers that there are none.
+    empty_once: Option<u64>,
 }
 
 impl Inner {
@@ -186,12 +190,29 @@ impl FakeChain {
             ranges_down: false,
             range_reads: 0,
             calls_left: None,
+            header_lag: 0,
+            empty_once: None,
         })))
     }
 
     /// Answer `calls` more calls and refuse the ones after, until the next `allow_calls`.
     pub fn allow_calls(&self, calls: usize) {
         self.0.lock().expect("lock").calls_left = Some(calls);
+    }
+
+    /// Answer every call again.
+    pub fn allow_all_calls(&self) {
+        self.0.lock().expect("lock").calls_left = None;
+    }
+
+    /// Answer headers from a replica `blocks` behind the head, which does not know later ones.
+    pub fn lag_headers(&self, blocks: u64) {
+        self.0.lock().expect("lock").header_lag = blocks;
+    }
+
+    /// Answer the next read by hash of the pool's logs in `block` with none.
+    pub fn answer_empty_once(&self, block: u64) {
+        self.0.lock().expect("lock").empty_once = Some(block);
     }
 
     fn spend(&self, method: &'static str) -> Result<(), ChainError> {
@@ -422,7 +443,9 @@ impl Chain for FakeChain {
             self.fork(from, logs);
         }
         let mut inner = self.0.lock().expect("lock");
-        if number > inner.head && !inner.frozen.contains_key(&number) {
+        if number > inner.head.saturating_sub(inner.header_lag)
+            && !inner.frozen.contains_key(&number)
+        {
             return Ok(None);
         }
         let cut = match inner.header_from_fork {
@@ -456,6 +479,13 @@ impl Chain for FakeChain {
             let inner = self.0.lock().expect("lock");
             (0..=inner.head).find(|n| Self::answered(&inner, *n) == block)
         };
+        if number.is_some() {
+            let mut inner = self.0.lock().expect("lock");
+            if inner.empty_once == number && addresses.contains(&inner.pool) {
+                inner.empty_once = None;
+                return Ok(Vec::new());
+            }
+        }
         match number {
             Some(number) => self.read(addresses, number, number),
             None => Err(ChainError::Rpc {
