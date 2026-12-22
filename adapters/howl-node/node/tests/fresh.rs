@@ -415,3 +415,48 @@ async fn a_chain_that_makes_blocks_during_each_step_is_followed_to_its_head() {
     assert!(chain.count_reads() > 0, "the count was never read");
     assert_eq!(text(&http, "/howl/v1/ready").await.0, StatusCode::OK);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_ends_when_its_table_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::load();
+    let chain = FakeChain::new(
+        fixture.pool,
+        fixture.first_block,
+        fixture.logs.clone(),
+        fixture.head,
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = config(dir.path(), &fixture);
+    let (mut follower, engine) = howl_node::open(&config, chain.clone()).expect("open");
+    settle(&mut follower, &engine).await;
+    chain.fork(fixture.head, Vec::new());
+    chain.set_head(fixture.head + 1);
+    let snapshots = dir.path().join("table/snapshots");
+    std::fs::create_dir_all(&snapshots).expect("snapshots");
+    let mode = |mode| {
+        std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(mode)).expect("mode");
+    };
+    mode(0o555);
+    let stop = Arc::new(AtomicBool::new(false));
+    let following = {
+        let (engine, stop) = (Arc::clone(&engine), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            howl_node::follow_until(follower, &engine, Duration::from_millis(20), &stop)
+        })
+    };
+    let start = Instant::now();
+    while !following.is_finished() && start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ended = following.is_finished();
+    stop.store(true, Ordering::Relaxed);
+    let outcome = following.join().expect("joined");
+    assert!(ended && outcome.is_err(), "still following: {outcome:?}");
+    drop(engine);
+    // What the disk holds is whole: opened again, the table follows the fork.
+    mode(0o755);
+    let (mut follower, engine) = howl_node::open(&config, chain).expect("open again");
+    settle(&mut follower, &engine).await;
+}

@@ -270,6 +270,22 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// An endpoint of another chain would have the table read as reorganised away. One that does not
+/// answer now is followed once it does.
+fn refuse_other_chain(chain: &RpcChain, expected: u64) -> Result<(), String> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    match runtime.block_on(chain.chain_id()) {
+        Ok(id) if id != expected => Err(format!(
+            "the endpoint serves chain {id}, not --chain-id {expected}"
+        )),
+        Ok(_) => Ok(()),
+        Err(e) => {
+            tracing::warn!(error = %e, "the endpoint's chain id is not known yet");
+            Ok(())
+        }
+    }
+}
+
 fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut args = parse(args)?;
     args.limits.operator_token = std::env::var("HOWL_NODE_OPERATOR_TOKEN")
@@ -277,6 +293,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         .filter(|token| !token.is_empty());
     args.limits.validate()?;
     let chain = RpcChain::new(endpoint()?, args.node.pool).map_err(|e| e.to_string())?;
+    refuse_other_chain(&chain, args.node.chain_id)?;
     let (follower, engine) =
         howl_node::open_with(&args.node, chain, args.tuning).map_err(|e| e.to_string())?;
     tracing::info!(
@@ -318,7 +335,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     // The follower returns `Ok` only once `stop` is set, so any other end is a failure.
     let followed = match following.join() {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(format!("the follower could not start: {e}")),
+        Ok(Err(e)) => Err(format!("the follower ended: {e}")),
         Err(_) => Err("the follower panicked".to_owned()),
     };
     served.and(followed)

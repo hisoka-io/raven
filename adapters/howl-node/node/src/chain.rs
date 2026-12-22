@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::future::Future;
+use std::time::Duration;
 
 use howl_indexer::RawLog;
 use serde_json::{json, Value};
@@ -19,6 +20,12 @@ pub enum ChainError {
         method: &'static str,
         /// The endpoint's message.
         message: String,
+    },
+    /// The endpoint takes no more calls for now.
+    #[error("chain endpoint limits the rate of calls: {method}")]
+    RateLimited {
+        /// Method called.
+        method: &'static str,
     },
     /// The endpoint answered with something this build cannot read.
     #[error("chain endpoint answered {method} with an unreadable result: {what}")]
@@ -50,12 +57,17 @@ impl ChainError {
         match self {
             Self::Rpc { .. } | Self::TooLarge { .. } => true,
             Self::Transport(kind) => kind == TIMED_OUT,
-            Self::Malformed { .. } | Self::NoCode => false,
+            Self::RateLimited { .. } | Self::Malformed { .. } | Self::NoCode => false,
         }
     }
 }
 
 const TIMED_OUT: &str = "timed out";
+
+/// How long a logs read over a range may take, and any other call: one backend that never answers
+/// must not hold the follower for as long as a slow range may.
+const RANGE_TIMEOUT: Duration = Duration::from_secs(30);
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A block's hash and its parent's: a run of headers that link proves one chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,7 +251,6 @@ impl RpcChain {
     /// [`ChainError::Transport`] when the HTTP client cannot be built.
     pub fn new(url: String, pool: [u8; 20]) -> Result<Self, ChainError> {
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|_| ChainError::Transport("could not build the HTTP client".to_owned()))?;
         Ok(Self {
@@ -269,9 +280,13 @@ impl RpcChain {
         })
     }
 
-    async fn get_logs(&self, filter: Value) -> Result<Vec<BlockLog>, ChainError> {
+    async fn get_logs(
+        &self,
+        filter: Value,
+        timeout: Duration,
+    ) -> Result<Vec<BlockLog>, ChainError> {
         let result = self
-            .call_limited("eth_getLogs", filter, self.log_bytes_limit)
+            .call_limited("eth_getLogs", filter, self.log_bytes_limit, timeout)
             .await?;
         let mut logs = Vec::new();
         for log in result.as_array().ok_or(ChainError::Malformed {
@@ -284,7 +299,8 @@ impl RpcChain {
     }
 
     async fn call(&self, method: &'static str, params: Value) -> Result<Value, ChainError> {
-        self.call_limited(method, params, usize::MAX).await
+        self.call_limited(method, params, usize::MAX, CALL_TIMEOUT)
+            .await
     }
 
     /// [`Self::call`], dropping an answer longer than `limit` bytes as it arrives.
@@ -293,17 +309,22 @@ impl RpcChain {
         method: &'static str,
         params: Value,
         limit: usize,
+        timeout: Duration,
     ) -> Result<Value, ChainError> {
         let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
         let mut response = self
             .client
             .post(&self.url)
+            .timeout(timeout)
             .json(&request)
             .send()
             .await
             // The error's text names the URL; only its kind leaves this function.
             .map_err(|e| ChainError::Transport(transport_kind(&e).to_owned()))?;
         let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(ChainError::RateLimited { method });
+        }
         let too_large = ChainError::TooLarge { method, limit };
         if response
             .content_length()
@@ -327,15 +348,18 @@ impl RpcChain {
         })?;
         drop(raw);
         if let Some(error) = body.get("error") {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("no message");
+            // Told from a cap on the range by its words: endpoints use one code, -32005, for both.
+            let words = message.to_ascii_lowercase();
+            if words.contains("rate limit") || words.contains("rate-limit") {
+                return Err(ChainError::RateLimited { method });
+            }
             return Err(ChainError::Rpc {
                 method,
-                message: error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("no message")
-                    .chars()
-                    .take(200)
-                    .collect(),
+                message: message.chars().take(200).collect(),
             });
         }
         body.get_mut("result")
@@ -396,11 +420,14 @@ impl Chain for RpcChain {
         from: u64,
         to: u64,
     ) -> Result<Vec<BlockLog>, ChainError> {
-        self.get_logs(json!([{
-            "address": hex_list(addresses),
-            "fromBlock": quantity(from),
-            "toBlock": quantity(to),
-        }]))
+        self.get_logs(
+            json!([{
+                "address": hex_list(addresses),
+                "fromBlock": quantity(from),
+                "toBlock": quantity(to),
+            }]),
+            RANGE_TIMEOUT,
+        )
         .await
     }
 
@@ -409,10 +436,13 @@ impl Chain for RpcChain {
         addresses: &[[u8; 20]],
         block: [u8; 32],
     ) -> Result<Vec<BlockLog>, ChainError> {
-        self.get_logs(json!([{
-            "address": hex_list(addresses),
-            "blockHash": hex(&block),
-        }]))
+        self.get_logs(
+            json!([{
+                "address": hex_list(addresses),
+                "blockHash": hex(&block),
+            }]),
+            CALL_TIMEOUT,
+        )
         .await
     }
 

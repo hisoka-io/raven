@@ -218,7 +218,8 @@ fn at_head(step: &Step, head: Option<u64>) -> bool {
 /// Runs on the calling thread.
 ///
 /// # Errors
-/// When the follower's runtime cannot start; nothing is followed then.
+/// When the follower's runtime cannot start, and when the table's storage failed: the table in
+/// memory is then ahead of the disk or behind it, and only opening it again tells which.
 pub fn follow_until<C: Chain>(
     mut follower: Follower<C>,
     engine: &Engine,
@@ -269,6 +270,9 @@ pub fn follow_until<C: Chain>(
             Err(e) => {
                 if let Err(refresh) = publish_failed(&follower, engine, &e) {
                     tracing::error!(error = %refresh, "publishing the table failed");
+                }
+                if let follow::FollowError::Store(e) = e {
+                    return Err(std::io::Error::other(e));
                 }
                 tracing::warn!(error = %e, "follow step failed; retrying");
                 poll

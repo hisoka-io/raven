@@ -148,7 +148,7 @@ struct Inner {
     calls_left: Option<usize>,
     /// Headers are answered by a replica this many blocks behind the head.
     header_lag: u64,
-    /// The next read by hash of the pool's logs in this block answers that there are none.
+    /// The next read of the pool's logs that holds this block answers that there are none.
     empty_once: Option<u64>,
 }
 
@@ -210,7 +210,7 @@ impl FakeChain {
         self.0.lock().expect("lock").header_lag = blocks;
     }
 
-    /// Answer the next read by hash of the pool's logs in `block` with none.
+    /// Answer the next read of the pool's logs that holds `block` with none.
     pub fn answer_empty_once(&self, block: u64) {
         self.0.lock().expect("lock").empty_once = Some(block);
     }
@@ -507,6 +507,11 @@ impl Chain for FakeChain {
             inner.range_reads += 1;
             if inner.ranges_down {
                 return Err(ChainError::Transport("could not connect".to_owned()));
+            }
+            let asked = |block: u64| (from..=to).contains(&block);
+            if inner.empty_once.is_some_and(asked) && addresses.contains(&inner.pool) {
+                inner.empty_once = None;
+                return Ok(Vec::new());
             }
             inner.head.saturating_sub(inner.range_lag)
         };

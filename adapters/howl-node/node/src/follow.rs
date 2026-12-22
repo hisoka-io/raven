@@ -5,7 +5,9 @@
 //! every answer names the block it reflects and the wallet decides how deep a block it
 //! trusts. A step first compares the hash recorded for the table's last block with the
 //! chain's. When they differ the chain reorganised below the tip: the table goes back to the
-//! newest recorded block the chain still has, and the step reads on from there.
+//! newest recorded block the chain still has, and the step reads on from there. A block the
+//! endpoint does not have is no sign of that: it may be a replica behind, or one still syncing.
+//! The table then waits, and is not at the head while it does.
 //!
 //! Within the walk depth of the head a step reads the header of every block it covers, and so does a
 //! step that starts less than twice the walk depth below the head and ends within it. The headers
@@ -140,10 +142,6 @@ pub enum Step {
     },
 }
 
-/// Steps the table's last block may be missing from the chain, with the blocks below it
-/// unchanged, before the chain is taken to be shorter. Until then it is a replica behind.
-pub const LAG_STEPS: u32 = 8;
-
 /// The default walk depth: blocks below the head within which a step reads the header of every
 /// block it covers and the pool's count at the newest. The count is read up to this deep, right
 /// after the newest header, so the depth plus the blocks produced while one step runs must lie
@@ -244,7 +242,6 @@ pub struct Follower<C> {
     walked: Walked,
     /// A logs range the endpoint refused, and the reads since.
     refused_range: Option<(u64, u32)>,
-    lagged: u32,
     recent: VecDeque<(u64, [u8; 32])>,
     /// The block a step last read from when the pool's count refused its batch.
     refused: Option<u64>,
@@ -302,7 +299,6 @@ impl<C: Chain> Follower<C> {
             walk_blocks: walk_blocks.max(1),
             walked: Walked::default(),
             refused_range: None,
-            lagged: 0,
             recent: VecDeque::new(),
             refused: None,
             gap: None,
@@ -369,7 +365,12 @@ impl<C: Chain> Follower<C> {
         self.head_seen = Some(head);
         let from = self.indexer.next_block();
         if from > head {
-            return Ok(Step::Idle { head });
+            // Below the table's last block, or the first to read, it is the endpoint that is behind.
+            return Ok(if from - head == 1 {
+                Step::Idle { head }
+            } else {
+                Step::Moved
+            });
         }
         let mut last = from.saturating_add(self.range - 1);
         // A read back over a gap reaches the block that showed it, so it meets the gap again
@@ -434,6 +435,14 @@ impl<C: Chain> Follower<C> {
                         ..
                     } if found > expected => Some(Missing {
                         leaf: *expected,
+                        through: *block,
+                    }),
+                    IndexError::GenesisMismatch {
+                        block,
+                        reason: "leaf 0 is a note",
+                        ..
+                    } => Some(Missing {
+                        leaf: 0,
                         through: *block,
                     }),
                     IndexError::CheckpointAhead { indexed, block, .. } => Some(Missing {
@@ -548,6 +557,7 @@ impl<C: Chain> Follower<C> {
             }
             match self.chain.logs(&self.list.addresses(), from, to).await {
                 Ok(logs) => break logs,
+                Err(e) if !e.may_fit_smaller() => return Err(e.into()),
                 Err(e) => to = self.halve(from, to, e)?,
             }
         };
@@ -855,55 +865,53 @@ impl<C: Chain> Follower<C> {
         Ok(())
     }
 
-    /// Go back to the newest mark the chain still has, when the newest one is gone. A newest
-    /// block missing above a head that is still the table's own is waited for [`LAG_STEPS`]
-    /// steps: a load-balanced endpoint may answer from a replica behind the one the table was
-    /// read from, and that looks the same as a chain cut back with nothing added yet. So is a block
-    /// missing at or below the head: a chain holds every block up to its head, so two replicas
-    /// answered.
+    /// Go back to the newest mark the chain still has, when it has another block at the newest one.
+    /// A block it does not have says nothing: the endpoint may answer from a replica behind the one
+    /// the table was read from. Only a head below the table's last block that is not the block read
+    /// there shows a shorter chain to be another.
     async fn reorganised(&mut self) -> Result<Option<Step>, FollowError> {
         let marks: Vec<Mark> = self.store.marks().to_vec();
         let Some(newest) = marks.last() else {
             return Ok(None);
         };
         match self.chain.block_hash(newest.block).await? {
-            Some(hash) if hash == newest.hash => {
-                self.lagged = 0;
-                return Ok(None);
-            }
+            Some(hash) if hash == newest.hash => return Ok(None),
             Some(_) => {}
-            None if self.lagged < LAG_STEPS => {
+            None => {
                 let head = self.chain.head().await?;
-                if head >= newest.block || self.is_prefix(&marks, head).await? {
-                    self.lagged += 1;
+                if head >= newest.block || self.may_be_prefix(&marks, head).await? {
                     return Ok(Some(Step::Moved));
                 }
             }
-            None => {}
         }
-        let mut keep = None;
+        let mut unknown = false;
         for mark in marks.iter().rev().skip(1) {
-            if self.chain.block_hash(mark.block).await? == Some(mark.hash) {
-                keep = Some(*mark);
-                break;
+            match self.chain.block_hash(mark.block).await? {
+                Some(hash) if hash == mark.hash => return self.back_to(Some(*mark)).map(Some),
+                Some(_) => {}
+                None => unknown = true,
             }
         }
-        self.back_to(keep).map(Some)
+        if unknown {
+            return Ok(Some(Step::Moved));
+        }
+        self.back_to(None).map(Some)
     }
 
-    /// Whether the chain up to `head` may be a prefix of the table's: the newest mark at or
-    /// below it is intact, and the head block is the one the table read there when it kept
-    /// that block's hash.
-    async fn is_prefix(&self, marks: &[Mark], head: u64) -> Result<bool, FollowError> {
+    /// Whether the chain up to `head` may be a prefix of the table's: neither the newest mark at or
+    /// below it nor the head, when the table kept that block's hash, is another block.
+    async fn may_be_prefix(&self, marks: &[Mark], head: u64) -> Result<bool, FollowError> {
         if let Some(mark) = marks.iter().rev().find(|mark| mark.block <= head) {
-            if self.chain.block_hash(mark.block).await? != Some(mark.hash) {
+            let hash = self.chain.block_hash(mark.block).await?;
+            if hash.is_some_and(|hash| hash != mark.hash) {
                 return Ok(false);
             }
         }
-        Ok(match self.read_hash(head) {
-            Some(hash) => self.chain.block_hash(head).await? == Some(hash),
-            None => true,
-        })
+        let Some(read) = self.read_hash(head) else {
+            return Ok(true);
+        };
+        let hash = self.chain.block_hash(head).await?;
+        Ok(hash.is_none_or(|hash| hash == read))
     }
 
     /// A read that skipped leaf `missing.leaf`: the gap handling of the module docs.
@@ -954,7 +962,6 @@ impl<C: Chain> Follower<C> {
         self.upper
             .truncate(usize::try_from(to.leaf_count / BLOCK_LEAVES).unwrap_or(0));
         self.reset()?;
-        self.lagged = 0;
         self.refused = None;
         self.gap = None;
         Ok(Step::Rewound {

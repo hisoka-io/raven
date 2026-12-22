@@ -264,3 +264,55 @@ async fn an_endpoint_error_never_carries_the_url() {
     );
     assert!(!format!("{chain:?}").contains("key-0123456789abcdef"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_refusal_of_the_range_is_answered_with_a_smaller_one() {
+    use axum::http::StatusCode;
+    let too_many = |code: i64, message: &str| {
+        json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": code, "message": message } })
+            .to_string()
+    };
+    for (status, body, smaller) in [
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "<html>slow down</html>".to_owned(),
+            false,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            too_many(-32005, "too many requests"),
+            false,
+        ),
+        (
+            StatusCode::OK,
+            too_many(-32005, "rate-limit exceeded"),
+            false,
+        ),
+        (
+            StatusCode::OK,
+            too_many(-32000, "You reached Public endpoint rate limit"),
+            false,
+        ),
+        (
+            StatusCode::OK,
+            too_many(-32005, "query returned more than 10000 results"),
+            true,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            too_many(-32600, "ranges over 100 blocks"),
+            true,
+        ),
+    ] {
+        let answer = (status, body.clone());
+        let app = Router::new().route("/", post(move || async move { answer }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/", listener.local_addr().expect("address"));
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        let chain = RpcChain::new(url, [1; 20]).expect("client");
+        let error = chain.logs(&[[1; 20]], 1, 9).await.expect_err("refused");
+        assert_eq!(error.may_fit_smaller(), smaller, "{status} {body}: {error}");
+    }
+}

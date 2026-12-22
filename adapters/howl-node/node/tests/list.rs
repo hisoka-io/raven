@@ -582,6 +582,60 @@ async fn a_list_read_back_short_of_a_note_once_leaves_the_table_as_it_is() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_range_that_lacked_the_genesis_leaf_once_is_read_again() {
+    let run = Run::live();
+    let genesis = run
+        .logs
+        .iter()
+        .find(|log| log.address == run.config.pool && howl_indexer::inserts_leaf(log))
+        .expect("the genesis leaf")
+        .block_number;
+    assert!(genesis + howl_node::follow::WALK_BLOCKS < run.head);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chain = fake(&run, run.head);
+    chain.answer_empty_once(genesis);
+    let mut node = Node::open(dir.path(), &run, chain);
+    node.catch_up().await;
+    assert_eq!(node.list().await, expected(&run, &run.logs));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endpoint_far_behind_costs_neither_the_table_nor_the_list() {
+    let run = Run::live();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chain = fake(&run, run.head);
+    let mut node = Node::open(dir.path(), &run, chain.clone());
+    node.catch_up().await;
+    let whole = node.list().await;
+    for head in [run.head - 40, 0] {
+        for start in ["running", "restarted"] {
+            chain.set_head(head);
+            if start == "restarted" {
+                drop(node);
+                node = Node::open(dir.path(), &run, chain.clone());
+            }
+            for _ in 0..30 {
+                let step = node.step().await;
+                assert!(matches!(step, Step::Moved), "{start} at {head}: {step:?}");
+            }
+            chain.set_head(run.head);
+            let steps = node.catch_up().await;
+            assert!(
+                !steps.iter().any(|s| matches!(s, Step::Rewound { .. })),
+                "{start} at {head}: {steps:?}"
+            );
+            assert_eq!(node.list().await, whole, "{start} at {head}");
+        }
+    }
+    // With nothing held, a head below the first block to read is no head to be at.
+    let empty = tempfile::tempdir().expect("tempdir");
+    chain.set_head(0);
+    let mut node = Node::open(empty.path(), &run, chain);
+    let step = node.step().await;
+    assert!(matches!(step, Step::Moved), "{step:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_replica_behind_now_and_then_does_not_keep_the_node_from_the_head() {
     let run = Run::live();
     let dir = tempfile::tempdir().expect("tempdir");

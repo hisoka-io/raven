@@ -1802,7 +1802,7 @@ async fn rows_that_disagree_with_the_chain_are_walked_back_past_marks_that_still
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_backend_behind_the_table_is_waited_for_and_a_shorter_chain_is_not() {
+async fn a_shorter_chain_is_waited_for_until_a_block_differs() {
     let fixture = Fixture::load();
     let (logs, leaves, last) = long_chain(&fixture, 30, 9, 0x1a6);
     let chain = FakeChain::new(fixture.pool, fixture.first_block, logs, last);
@@ -1823,21 +1823,20 @@ async fn a_backend_behind_the_table_is_waited_for_and_a_shorter_chain_is_not() {
     assert_eq!(node.sync().await, at_tip);
     assert_eq!(node.engine.encodes(), encodes);
 
-    // A chain that stays shorter is followed after a bounded wait.
+    // However long it stays shorter, only another block where the table has one is a fork.
     chain.set_head(last - 3);
-    let mut moved = 0;
-    let rewound = loop {
-        match node.step().await {
-            Step::Moved => moved += 1,
-            step => break step,
-        }
-        assert!(moved <= 64, "the shorter chain is never followed");
-    };
+    for _ in 0..64 {
+        assert_eq!(node.step().await, Step::Moved);
+    }
+    assert_eq!(node.sync().await, at_tip);
+    chain.fork(last - 2, Vec::new());
+    chain.set_head(last);
+    let rewound = node.step().await;
     assert!(matches!(rewound, Step::Rewound { .. }), "{rewound:?}");
     node.catch_up().await;
     let shorter = node.sync().await;
     let count = shorter.leaf_count as usize;
-    assert!(count < leaves.len() && shorter.block <= last - 3);
+    assert!(count < leaves.len());
     assert_eq!(shorter.root, root_of(&leaves[..count]));
 }
 
