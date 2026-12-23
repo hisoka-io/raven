@@ -22,7 +22,7 @@ export async function openWallet(HowlClient, run, rpc, signerOf = () => READS_ON
     signer: await signerOf(provider),
     config: { chainId: BigInt(run.chainId), pool: run.pool, keystore: run.keystore, startBlock: 1 },
     seed: await SeedRoot.fromMnemonic(run.seed),
-    prover: { deposit: () => Promise.reject(new Error("this wallet proves nothing")) },
+    prover: { runsOn: "device", deposit: () => Promise.reject(new Error("this wallet proves nothing")) },
     logSpan: 50_000,
     receiptPollMs: 100,
     receiptTimeoutMs: 30_000,
