@@ -6,8 +6,8 @@
 #   local-run.sh <darkpool checkout> <out dir> [port]
 #
 # Writes <out>/full.json, <out>/fork.json (anvil states) and <out>/run.json (addresses, the wallet's
-# throwaway seed). Needs node 20 to 22, anvil, and the native bb the checkout pins, at ~/.bb/bb or
-# BB_NATIVE_PATH.
+# throwaway seed). Needs node 20 to 22, anvil, and what the checkout's rehearsal needs beside git: the
+# proving keys of its circuits and its prover binary (HOWL_CIRCUITS_DIR, HOWL_CIRCOM_PROVER).
 set -euo pipefail
 E2E="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DARKPOOL="$(cd "${1:?darkpool checkout}" && pwd)"
@@ -22,9 +22,13 @@ PIN="$(tr -d '[:space:]' <"$E2E/darkpool.rev")"
 # The rehearsal stops its chain when it ends, so a copy of it saves the chain first.
 scripts="$DARKPOOL/packages/evm-contracts/scripts"
 dump() { printf 'cast rpc --rpc-url "$RPC" anvil_dumpState | jq -r . | cut -c3- | xxd -r -p | gunzip >"$WORK/%s"\n' "$1"; }
+# The full chain is kept before the rehearsal's last step, which only reads it.
 awk -v fork="$(dump fork.json)" -v full="$(dump full.json)" '
   /^client_path 2$/ { print fork; forks++ }
-  /^echo "\[11\/11\]/ { print full; fulls++ }
+  match($0, /^echo "\[[0-9]+\/[0-9]+\]/) {
+    split(substr($0, RSTART + 7, RLENGTH - 8), step, "/")
+    if (step[1] == step[2]) { print full; fulls++ }
+  }
   { print }
   END { exit !(forks == 1 && fulls == 1) }' "$scripts/rehearse-local.sh" >"$scripts/rehearse-kept.sh"
 rm -rf "$OUT/work"

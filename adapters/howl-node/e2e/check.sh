@@ -15,6 +15,7 @@ set -uo pipefail
 E2E="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOWL="$(cd "$E2E/.." && pwd)"
 PORT="${E2E_PORT:-19020}"
+export E2E_PORT="$PORT"
 TARGET="${CARGO_TARGET_DIR:-$HOWL/target}"
 export HOWL_NODE_BIN="${HOWL_NODE_BIN:-$TARGET/release/howl-node}"
 OUT="$(mktemp -d)"
@@ -85,6 +86,8 @@ step_list() {
   need_run list
   build_node && build_client || return
   chain "$LOCAL_RUN/full.json" && node && caught_up && compare --rows all || return
+  local full_head
+  full_head=$(cast block-number --rpc-url "http://127.0.0.1:$PORT")
   # A fork that lacks the wallet's second path, longer than the chain it replaces.
   swap_chain "$LOCAL_RUN/fork.json" && cast rpc --rpc-url "http://127.0.0.1:$PORT" anvil_mine 0x100 >/dev/null &&
     caught_up && compare --rows all && grep -q reorganised "$OUT/node.log" || return
@@ -92,7 +95,7 @@ step_list() {
   # an endpoint behind, and is not ready.
   swap_chain "$LOCAL_RUN/full.json" || return
   sleep 3
-  if [[ "$(curl -s "http://127.0.0.1:$((PORT + 1))/howl/v1/ready")" == ready\ *head=183 ]]; then echo "ready on a shorter chain"; return 1; fi
+  if [[ "$(curl -s "http://127.0.0.1:$((PORT + 1))/howl/v1/ready")" == ready\ *head="$full_head" ]]; then echo "ready on a shorter chain"; return 1; fi
   cast rpc --rpc-url "http://127.0.0.1:$PORT" anvil_mine 0x200 >/dev/null && caught_up && compare || return
   kill "$NODE"; wait "$NODE" 2>/dev/null
   node && caught_up && compare || return
@@ -113,7 +116,7 @@ step_package() {
 }
 step_showcase() {
   [[ -d "${WALLET:-}" ]] || die "showcase needs WALLET"
-  export WALLET E2E_PORT="$PORT"
+  export WALLET
   need_run showcase
   build_node && build_client && "$E2E/showcase/run.sh" && "$E2E/showcase/run.sh" --red-proof
 }

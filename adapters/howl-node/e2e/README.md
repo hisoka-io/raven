@@ -31,5 +31,9 @@ DARKPOOL=$PWD/darkpool LOCAL_RUN=$PWD/out adapters/howl-node/e2e/check.sh all
 | `showcase` | the wallet client shows one account from plain logs and through the node, in Node and on a cross-origin isolated page in Chromium, and ends on plain logs with that account whenever the node cannot serve |
 | `live` | `LIVE_NODE` is ready and its list equals the live pool's logs |
 
-It needs node 20 to 22, pnpm, anvil and cast 1.3.2, jq, xxd, python3, wasm-pack, and the native bb the
-pinned checkout asks for, at `~/.bb/bb` or `BB_NATIVE_PATH`.
+It needs node 20 to 22, pnpm, anvil and cast 1.3.2, jq, xxd, python3, wasm-pack, and what the pinned
+checkout's rehearsal needs beside git: circom 2.2.3 for its build, the proving keys of its circuits and
+its prover binary (`HOWL_CIRCUITS_DIR`, `HOWL_CIRCOM_PROVER`).
+
+`regenerate-vectors.sh <darkpool checkout> <out dir of local-run.sh> [port]` remakes every test vector
+that comes from Howl's code, here and in `adapters/howl`, and prints the pins to move after it.

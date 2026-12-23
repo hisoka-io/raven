@@ -16,7 +16,10 @@ const EMITTER =
   "0x3660041460715760003560001a806020026001018036038082600037905081600114603b5781600214604457816003" +
   "1460505781600414605f57005b600135906000a1005b602135600135826000a2005b604135602135600135836000a300" +
   "5b606135604135602135600135846000a4005b60005460005260206000f3";
-const PORTS = Array.from({ length: 60 }, (_, i) => 19_040 + i);
+// Under e2e/check.sh the ports follow that script's own three, inside its twenty.
+const E2E_PORT = Number(process.env.E2E_PORT ?? 0);
+const PORTS =
+  E2E_PORT > 0 ? Array.from({ length: 17 }, (_, i) => E2E_PORT + 3 + i) : Array.from({ length: 60 }, (_, i) => 19_040 + i);
 const OTHER_CONTRACT = `0x${"0d".repeat(20)}`;
 const GAS = "0x1e8480";
 
