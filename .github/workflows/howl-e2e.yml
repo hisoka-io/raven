@@ -5,7 +5,9 @@ name: Howl e2e
 # restored through this commit's client and from the raw logs. The node's public list is compared with
 # the chain's logs through a fork and a restart. See adapters/howl-node/e2e/check.sh.
 #
-# Not on push: the run's proofs are real, so it takes tens of minutes.
+# Not on push: the run's proofs are real, so it takes tens of minutes. The run with Howl's contracts is started by
+# hand: it needs darkpool.rev to name a commit of the public repository, and a runner that has been given the proving
+# keys that commit's manifest records.
 #
 # Beside it, the same SDK in headless Chromium, as a bundled page and as an unpacked MV3 extension,
 # against a node following a local chain: adapters/howl-node/sdk/scripts/browser-smoke.sh.
@@ -30,6 +32,7 @@ env:
 jobs:
   e2e:
     name: Howl contracts + Raven node + client (real proofs)
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -77,8 +80,8 @@ jobs:
         run: |
           cargo build --release --locked --manifest-path darkpool/packages/circuits-circom/prover/Cargo.toml
           echo "HOWL_CIRCOM_PROVER=$GITHUB_WORKSPACE/darkpool/packages/circuits-circom/prover/target/release/howl-circom-prover" >> "$GITHUB_ENV"
-      # The proving keys of the pinned commit are provisioned on the runner: a setup run here would give other keys
-      # than the verifiers of that commit check.
+      # The runner must hold the proving keys of the pinned commit: a setup run here would give other keys than the
+      # verifiers of that commit check.
       - name: check the proving keys against the pinned manifest
         working-directory: darkpool/packages/circuits-circom
         run: node scripts/setup.mjs --check
