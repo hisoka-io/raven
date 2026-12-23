@@ -1,6 +1,6 @@
 # @hisoka-io/raven-howl-client
 
-A Howl wallet's history from a Raven node, on the Sepolia testnet. The wallet gets the same notes and
+A Howl wallet's history from a Raven node. Testnet software. The wallet gets the same notes and
 balance as from the raw chain log, and the node answers without knowing which notes are yours.
 
 ```ts

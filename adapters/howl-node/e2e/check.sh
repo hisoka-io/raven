@@ -8,7 +8,8 @@
 # WALLET     a built checkout of hisoka-io/darkpool that has the browser wallet client, with `npm ci` run in
 #            packages/wallet-runtime/browser-check (showcase)
 # LIVE_NODE  the node to compare with the live pool (live), with LIVE_RPC, an endpoint other than the node's:
-#            against its own, a log that endpoint drops goes unseen
+#            against its own, a log that endpoint drops goes unseen; and the deployment the node serves:
+#            LIVE_POOL, LIVE_KEYSTORE and LIVE_FROM, the block the pool was deployed in
 #
 # Builds what a step needs from this checkout, unless E2E_BUILT is set. Local ports from E2E_PORT (19020) up to its next twenty.
 set -uo pipefail
@@ -122,8 +123,9 @@ step_showcase() {
 }
 step_live() {
   local node="${LIVE_NODE:?LIVE_NODE}" rpc="${LIVE_RPC:?LIVE_RPC}"
-  curl -fsS "$node/howl/v1/ready" && command node "$E2E/compare-logs.mjs" --node "$node" --rpc "$rpc" --from 12327852 \
-    --pool 0x17621323035148285F78638da2E28312f92D6250 --keystore 0xCE8F0E59111ee1D3439512f4f0f13E354999f2cb
+  local pool="${LIVE_POOL:?LIVE_POOL}" keystore="${LIVE_KEYSTORE:?LIVE_KEYSTORE}" from="${LIVE_FROM:?LIVE_FROM}"
+  curl -fsS "$node/howl/v1/ready" && command node "$E2E/compare-logs.mjs" --node "$node" --rpc "$rpc" --from "$from" \
+    --pool "$pool" --keystore "$keystore"
 }
 
 (($#)) || die "name a step"

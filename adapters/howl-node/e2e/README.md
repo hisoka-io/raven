@@ -29,7 +29,7 @@ DARKPOOL=$PWD/darkpool LOCAL_RUN=$PWD/out adapters/howl-node/e2e/check.sh all
 | `giveup` | a node that is stopped, slow, busy, behind or altered makes `read` throw in time |
 | `package` | the packages hold what they should, and load and read in Chromium |
 | `showcase` | the wallet client shows one account from plain logs and through the node, in Node and on a cross-origin isolated page in Chromium, and ends on plain logs with that account whenever the node cannot serve |
-| `live` | `LIVE_NODE` is ready and its list equals the live pool's logs |
+| `live` | `LIVE_NODE` is ready and its list equals the logs of the pool at `LIVE_POOL`, with its keystore `LIVE_KEYSTORE`, from the block `LIVE_FROM` it was deployed in, read from `LIVE_RPC` |
 
 It needs node 20 to 22, pnpm, anvil and cast 1.3.2, jq, xxd, python3, wasm-pack, and what the pinned
 checkout's rehearsal needs beside git: circom 2.2.3 for its build, the proving keys of its circuits and

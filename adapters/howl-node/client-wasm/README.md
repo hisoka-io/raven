@@ -1,8 +1,8 @@
 # @hisoka-io/howl-client-wasm
 
 The WebAssembly client that `@hisoka-io/raven-howl-client` runs on the device: it builds private
-reads of a Howl node's rows under a key drawn inside the wasm, and opens their answers. For the
-Sepolia testnet.
+reads of a Howl node's rows under a key drawn inside the wasm, and opens their answers. Testnet
+software.
 
 Three builds of one wasm, published as three packages:
 

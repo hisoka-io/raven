@@ -196,9 +196,8 @@ container's restart policy brings it back.
 Before pointing a node at an endpoint, check it with the same reads the follower makes:
 
 ```sh
-HOWL_NODE_RPC_URL=https://ethereum-sepolia-rpc.publicnode.com howl-node check --chain-id 11155111 \
-  --pool 0x17621323035148285F78638da2E28312f92D6250 \
-  --keystore 0xCE8F0E59111ee1D3439512f4f0f13E354999f2cb --deployment-block 12327852
+HOWL_NODE_RPC_URL=<endpoint> howl-node check --chain-id <chain id> \
+  --pool <pool> --keystore <keystore> --deployment-block <block the pool was deployed in>
 # in the image:
 docker run --rm -e HOWL_NODE_RPC_URL=<endpoint> --entrypoint howl-node howl-node check ...
 ```
@@ -211,17 +210,19 @@ the pool and its keystore from the deployment block, halved while the endpoint r
 `address_filter` (the answer holds no other contract's) and `genesis` (the genesis leaf with the root
 the pool saved over it). The check reads only; the endpoint URL is never printed.
 
-## Hosting for the Ethereum Sepolia pool
+## Hosting for a pool
 
-One node serves one pool. For the Howl test deployment on Ethereum Sepolia (chain `11155111`):
+One node serves one pool: a Howl pool whose tree is hashed over the BLS12-381 scalar field, as the
+contracts at `e2e/darkpool.rev` build it. The node reads the pool's genesis leaf first and serves only
+a deployment whose leaf it computes itself. The values come from that pool's deployment record:
 
 | Variable | Value |
 |---|---|
-| `HOWL_NODE_RPC_URL` | a Sepolia JSON-RPC endpoint that passes `howl-node check` |
-| `HOWL_CHAIN_ID` | `11155111` |
-| `HOWL_POOL` | `0x17621323035148285F78638da2E28312f92D6250` |
-| `HOWL_KEYSTORE` | `0xCE8F0E59111ee1D3439512f4f0f13E354999f2cb` |
-| `HOWL_DEPLOYMENT_BLOCK` | `12327852` |
+| `HOWL_NODE_RPC_URL` | a JSON-RPC endpoint of the pool's chain that passes `howl-node check` |
+| `HOWL_CHAIN_ID` | the chain id, `11155111` for Ethereum Sepolia |
+| `HOWL_POOL` | the pool's address |
+| `HOWL_KEYSTORE` | the address of the keystore the pool was initialised with |
+| `HOWL_DEPLOYMENT_BLOCK` | the block the pool was deployed in |
 | `HOWL_PARAM_SET` | `2` (default) |
 | `HOWL_DATA_DIR` | the volume, `/data` by default |
 | `PORT` | `8645` by default |
@@ -244,7 +245,7 @@ A pruned endpoint serves; `howl-node check` confirms all three.
 **Endpoint calls.** Per new block near the head: its header, its logs by hash and the pool's count, with
 one read of the head per `--poll-ms`.
 
-**Sizing.** Measured: the node on the Sepolia pool holds 15 MB, and a list of 400,000 logs about 110 MB
+**Sizing.** Measured on a Sepolia pool: the node holds 15 MB, and a list of 400,000 logs about 110 MB
 more. Each 2,048 rows add an encoded shard.
 
 **Routes to monitor.** `/howl/v1/health` for the platform's liveness probe, `/howl/v1/ready` for
