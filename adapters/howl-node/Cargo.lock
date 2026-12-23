@@ -39,13 +39,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "ark-bn254"
+name = "ark-bls12-381"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d69eab57e8d2663efa5c63135b2af4f396d66424f88954c21104125ab6b3e6bc"
+checksum = "3df4dcc01ff89867cd86b0da835f23c3f02738353aaee7dde7495af71363b8d5"
 dependencies = [
  "ark-ec",
  "ark-ff",
+ "ark-serialize",
  "ark-std",
 ]
 
@@ -457,7 +458,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -580,7 +581,6 @@ dependencies = [
 name = "howl-indexer"
 version = "0.1.0-alpha.0"
 dependencies = [
- "ark-bn254",
  "ark-ff",
  "howl-poseidon2",
  "howl-record",
@@ -592,7 +592,6 @@ name = "howl-node"
 version = "0.1.0-alpha.0"
 dependencies = [
  "arc-swap",
- "ark-bn254",
  "ark-ff",
  "axum",
  "bincode",
@@ -626,7 +625,7 @@ dependencies = [
 name = "howl-poseidon2"
 version = "0.1.0-alpha.0"
 dependencies = [
- "ark-bn254",
+ "ark-bls12-381",
  "ark-ff",
  "thiserror",
 ]
@@ -649,7 +648,6 @@ dependencies = [
 name = "howl-store"
 version = "0.1.0-alpha.0"
 dependencies = [
- "ark-bn254",
  "ark-ff",
  "bincode",
  "howl-indexer",
@@ -669,7 +667,6 @@ dependencies = [
 name = "howl-wire"
 version = "0.1.0-alpha.0"
 dependencies = [
- "ark-bn254",
  "ark-ff",
  "howl-poseidon2",
  "sha2",
@@ -1189,7 +1186,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1427,7 +1424,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1681,7 +1678,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

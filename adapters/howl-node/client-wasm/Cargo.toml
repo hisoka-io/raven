@@ -46,7 +46,6 @@ howl-indexer = { path = "../../howl/indexer" }
 howl-node = { path = "../node" }
 howl-poseidon2 = { path = "../../howl/poseidon2" }
 raven-inspire-session = { path = "../../../crates/inspire-session" }
-ark-bn254 = "0.5"
 ark-ff = "0.5"
 axum = "0.7"
 http-body-util = "0.1"

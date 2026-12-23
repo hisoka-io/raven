@@ -22,7 +22,6 @@ howl-prefix-feed = { path = "../howl/prefix-feed" }
 howl-record = { path = "../howl/record" }
 raven-storage = { path = "../../crates/storage" }
 raven-inspire = { path = "../../crates/inspire" }
-ark-bn254 = "0.5"
 ark-ff = "0.5"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

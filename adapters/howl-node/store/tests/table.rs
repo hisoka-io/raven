@@ -5,12 +5,11 @@
 #[path = "../../../howl/indexer/tests/support/mod.rs"]
 mod chain;
 mod support;
-#[path = "../../../howl/indexer/tests/support/wallet.rs"]
-mod wallet;
 
-use ark_bn254::Fr;
+use ark_ff::{BigInteger, PrimeField};
 use chain::{Fixture, Rng};
 use howl_indexer::Indexer;
+use howl_poseidon2::Fr;
 use howl_prefix_feed::PrefixIndex;
 use howl_record::{decode, Kind, CELL_BYTES, RECORD_BYTES};
 use howl_store::{
@@ -54,14 +53,21 @@ fn cell_of(store: &NoteStore, position: u64) -> [u8; CELL_BYTES] {
         .expect("one cell")
 }
 
+fn scalar(bytes: &[u8; 32]) -> Fr {
+    Fr::from_be_bytes_mod_order(bytes)
+}
+
+fn bytes(value: Fr) -> [u8; 32] {
+    value
+        .into_bigint()
+        .to_bytes_be()
+        .try_into()
+        .expect("32 bytes")
+}
+
 /// The tree root over `leaves`: pairs hashed with their level, an odd node carried up.
 fn fold(leaves: &[u8]) -> [u8; 32] {
-    let mut nodes: Vec<Fr> = leaves
-        .as_chunks::<32>()
-        .0
-        .iter()
-        .map(wallet::scalar)
-        .collect();
+    let mut nodes: Vec<Fr> = leaves.as_chunks::<32>().0.iter().map(scalar).collect();
     let mut level = 0u64;
     while nodes.len() > 1 {
         nodes = nodes
@@ -73,7 +79,7 @@ fn fold(leaves: &[u8]) -> [u8; 32] {
             .collect();
         level += 1;
     }
-    wallet::bytes(nodes[0])
+    bytes(nodes[0])
 }
 
 #[test]
@@ -104,11 +110,7 @@ fn a_wallet_reads_its_notes_from_the_table_the_chain_produced() {
                 break;
             }
         }
-        let tags = wallet::candidate_tags(
-            &owner.sk_view,
-            owner.self_keys.len() as u64,
-            owner.incoming_keys.len() as u64,
-        );
+        let tags = owner.candidate_tags();
         let found = index.matches(&tags, 0);
         let mut owned = owner.owned_leaves.clone();
         owned.sort_unstable();
@@ -119,16 +121,13 @@ fn a_wallet_reads_its_notes_from_the_table_the_chain_produced() {
             owner.label
         );
 
-        let own_tags = owner.self_keys.len();
         for hit in found {
             let record = decode(&cell_of(&store, hit.position)).expect("a note cell decodes");
             let leaf = &fixture.leaves[hit.position as usize];
             assert_eq!(u64::from(record.leaf_index), hit.position);
             assert_eq!(record.leaf_prefix, leaf.commitment[..16]);
             // A note found under one of the wallet's own ephemerals is a self note.
-            let self_tag = owner.self_keys[..own_tags]
-                .iter()
-                .any(|key| key.even_y && Some(key.x) == leaf.tag);
+            let self_tag = leaf.tag.is_some_and(|tag| owner.self_tags.contains(&tag));
             assert_eq!(
                 record.kind,
                 if self_tag { Kind::Own } else { Kind::Payment }
@@ -478,7 +477,7 @@ fn the_served_leaves_fold_to_the_root_of_howls_tree() {
     assert_eq!(block.len() as u64, fixture.leaf_count);
     // Each leaf is a canonical scalar, the form Howl's `Fr` reads.
     for leaf in block.leaves.as_chunks::<32>().0 {
-        assert_eq!(&wallet::bytes(wallet::scalar(leaf)), leaf);
+        assert_eq!(&bytes(scalar(leaf)), leaf);
     }
     assert_eq!(
         block.leaves[..32],

@@ -121,6 +121,9 @@ describe.skipIf(!existsSync(WALLETS))("a wallet restored through the node", () =
       `${label}: ${passes} passes, ${source.openedRows().length} rows of ${raw.filter((l) => sealedWords(l, pool.address) > 0).length}, ` +
         `${moved.up} B up, ${moved.down} B down, ${Math.round(ms)} ms, ${want.notes.length} notes, ${want.sent.length} sent`,
     );
+    // Served by the node: its answers carried the list, and every note of the wallet was opened from a row it read.
+    expect(moved.down).toBeGreaterThan(0);
+    expect(source.openedRows().length).toBeGreaterThanOrEqual(want.notes.length);
     source.close();
     expect(block).toBe(head);
     expect(restored).toEqual(want);
@@ -218,6 +221,6 @@ describe.skipIf(!existsSync(WALLETS))("a wallet restored through the node", () =
     const change = (index: number) =>
       raw.map((l) => (l === notes[index] ? { ...l, topics: [l.topics[0]!, l.topics[1]!, `0x${"01".repeat(32)}`, ...l.topics.slice(3)] } : l));
     await expect(through(change(10))).rejects.toThrow("do not fold to the pool's saved root");
-    await expect(through(raw.filter((l) => l.blockNumber < notes.at(-1)!.blockNumber))).rejects.toThrow(/the list holds \d+ leaves, the pool 54/);
+    await expect(through(raw.filter((l) => l.blockNumber < notes.at(-1)!.blockNumber))).rejects.toThrow(new RegExp(`the list holds \\d+ leaves, the pool ${liveRun.next_leaf_index}`));
   });
 });

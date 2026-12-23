@@ -13,7 +13,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField};
 use axum::body::Body as HttpBody;
 use axum::http::{Request, StatusCode};
@@ -22,6 +21,7 @@ use howl_indexer::{
     inserts_leaf as is_leaf, RawLog, TOPIC_CHECKPOINT_SAVED, TOPIC_NEW_NOTE, TOPIC_NEW_PRIVATE_MEMO,
 };
 use howl_node::chain::{BlockLog, Chain, ChainError, Header};
+use howl_poseidon2::Fr;
 use howl_wire::{Answer, Body, RequestPrefix, PARAM_SET_D2048_CELL256};
 use http_body_util::BodyExt;
 use raven_inspire::math::GaussianSampler;

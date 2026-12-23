@@ -40,7 +40,7 @@ it("answers by address, in either case, and by block", async () => {
     expect(await source.getLogs({ address: [address], fromBlock: 30, toBlock: 90 })).toEqual(want);
   }
   expect(await source.getLogs({ address: everyone(list), fromBlock: 0, toBlock: liveRun.head })).toEqual(blank(liveRun));
-  await expect(source.getLogs({ address: [], fromBlock: 0, toBlock: liveRun.head + 1 })).rejects.toThrow("the list ends at block 183");
+  await expect(source.getLogs({ address: [], fromBlock: 0, toBlock: liveRun.head + 1 })).rejects.toThrow(`the list ends at block ${liveRun.head}`);
 });
 
 it("refuses a list that was cut, reordered, or does not hold every note", () => {

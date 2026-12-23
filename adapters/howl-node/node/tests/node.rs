@@ -5,8 +5,6 @@
 #[path = "../../../howl/indexer/tests/support/mod.rs"]
 mod chain;
 mod support;
-#[path = "../../../howl/indexer/tests/support/wallet.rs"]
-mod wallet;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -181,11 +179,7 @@ fn wallet_positions(
                     rows: &segment.rows,
                 })
                 .expect("absorb");
-            let tags = wallet::candidate_tags(
-                &owner.sk_view,
-                owner.self_keys.len() as u64,
-                owner.incoming_keys.len() as u64,
-            );
+            let tags = owner.candidate_tags();
             (
                 w,
                 index.matches(&tags, 0).iter().map(|m| m.position).collect(),

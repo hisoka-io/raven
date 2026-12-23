@@ -11,8 +11,8 @@
 //! and the leaves of two blocks (the note's, and the one holding leaf `n - 1`) [`path_at`]
 //! builds the full path at any `n`, and [`fold`] checks it by the circuit's own rule.
 
-use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField};
+use howl_poseidon2::Fr;
 
 /// Depth of the pool's tree.
 pub const TREE_DEPTH: usize = 32;
@@ -23,7 +23,7 @@ pub const BLOCK_LEVEL: usize = 10;
 /// Leaves in one block.
 pub const BLOCK_LEAVES: u64 = 1 << BLOCK_LEVEL;
 
-/// A tree node or leaf: a BN254 scalar, 32 bytes big-endian.
+/// A tree node or leaf: a scalar of the pool's field, 32 bytes big-endian.
 pub type Node = [u8; 32];
 
 /// Why a path could not be built or checked.
@@ -54,7 +54,7 @@ pub enum TreeError {
         needed: u64,
     },
     /// A value at or above the scalar modulus.
-    #[error("a node is not a canonical BN254 scalar")]
+    #[error("a node is not a canonical scalar")]
     NonCanonical,
     /// A path whose index has a right child at a level the path says is empty, which the
     /// circuit refuses.
