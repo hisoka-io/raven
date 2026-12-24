@@ -1,7 +1,9 @@
 # @hisoka-io/raven-howl-client
 
-A Howl wallet's history from a Raven node. Testnet software. The wallet gets the same notes and
-balance as from the raw chain log, and the node answers without knowing which notes are yours.
+A Howl wallet's history from a Raven node. Testnet software. From a node that serves the chain's own
+rows, the wallet gets the same notes and balance as from the raw chain log, and that node answers
+without knowing which notes are yours. [What is checked](#what-is-checked) says what a wallet can tell
+of a node that serves other rows, and when to read the plain logs.
 
 ```ts
 import * as wasm from "@hisoka-io/howl-client-wasm-web";
@@ -78,19 +80,36 @@ wallet; so must a row from `openedRows`.
 
 | Of the node's answer | Checked against |
 |---|---|
-| the number of notes and their leaves | the pool's leaf count and saved root, by `build` through the wallet's own RPC |
+| the number of notes, and the leaves up to the newest saved root | the pool's leaf count and that root, by `build` through the wallet's own RPC |
 | the asset, value, owner and keys sealed for a note of the wallet | that note's leaf, by the restore |
-| tags, ephemeral keys, nullifiers, sender records and a payment's memo | a sync from plain logs |
+| the leaves after the newest saved root, tags, ephemeral keys, nullifiers, sender records and a payment's memo | plain logs, which the integrator reads |
 
 A row whose words are filled in and that the restore still holds apart, as `DOES_NOT_OPEN` or, for a
 note the wallet minted itself, as `OWNER_NOT_THIS_ADDRESS`, does not open to its leaf. `read` then
 throws, and the wallet's plain logs decide. When they hold the note apart as well, its payer sealed it
-that way: leave that leaf out of the `heldApart` that `restore` returns from then on, and the node
-serves the wallet again.
+that way, and the node served it right: remember that note, by its index and its leaf, and leave it out
+of the `heldApart` that `restore` returns from then on. The node serves the wallet again; without this,
+one such payment keeps the wallet on plain logs.
 
 The third row of the table is the node's own reading of the chain, as good as the endpoint the node
-follows. A wallet compares it with the chain by syncing from plain logs now and then, and before it
-tells a payer that a payment is missing.
+follows, and money depends on it. With another nullifier a spent note shows as unspent. With other
+nullifiers and leaves a payment that landed looks expired, and its repeat pays twice; or a new payment
+looks made because an earlier one did the same. With another tag or ephemeral key a note is missing,
+and a wallet restored from its phrase takes an address or a deposit lane that is already in use. So an
+integrator reads the plain logs, and not this source:
+
+- before a payment is called landed, expired or beaten to its note, and when the pool says a note is
+  spent;
+- before a store that has none yet picks its deposit lane or gives out its first address;
+- before a payer is told that a payment is missing, and now and then to compare the whole account.
+
+This package does none of it by itself.
+
+A refused read is also an answer. A node that changes a row can learn from a wallet that refuses it
+that the note is that wallet's. After a row that does not open, this package keeps its list and asks
+for what every other wallet asks for, so the same source goes on refusing that row and a new source
+reads it afresh. After a row that differs from the list, it reads the whole list again, and a wallet
+that then reads elsewhere or falls silent shows as much.
 
 `build` gets a `ListSource`: a `LogSource` with the `blockHash` of the block the list ends at, for
 chain calls that name their block by hash, and those hashes as `seals`. Pass the newest block the
@@ -106,7 +125,7 @@ wallet's own RPC knows as `minBlock` to hold the node to it.
 | `Busy` | the node asked for a longer wait than `busyMs` |
 | `Behind` | the node had not reached `minBlock` after `behindMs` |
 | `Refused` | the node refused the request; `status` holds its HTTP status |
-| `Protocol` | an answer that does not decode, or a row that does not match the list or does not open to its leaf |
+| `Protocol` | an answer that does not decode, a row that does not match the list, or a note found for the wallet that does not open to its leaf |
 | `Closed` | `close()` ended the read |
 
 ## Sizes on the wire

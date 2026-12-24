@@ -93,7 +93,7 @@ it("reads a kept row again when it does not hold the words the list names", asyn
   expect(later.openedRows()).toEqual([one, two]);
 });
 
-it("refuses a row whose words open to no leaf of the tree, and reads it again from a node that has them", async () => {
+it("refuses a row whose words open to no leaf of the tree, with the same requests as a wallet it is not of", async () => {
   const notes = raw.filter((l) => sealedWords(l, POOL) > 0);
   const leafOf = (words: 5 | 7) => 1 + notes.findIndex((l) => sealedWords(l, POOL) === words);
   // The node hashes the words it was fed, so its row and its list agree.
@@ -109,11 +109,18 @@ it("refuses a row whose words open to no leaf of the tree, and reads it again fr
     node.logs = fedOther(leaf);
     const source = sourceOver(node);
     const wallet = toyWallet([[leaf]], 0, reason);
-    await expect(source.read(wallet.ask)).rejects.toThrow(
-      expect.objectContaining({ kind: "Protocol", message: "a row of the node does not open to its leaf in the pool's tree" }),
-    );
+    const refused = expect.objectContaining({ kind: "Protocol", message: "a row found for this wallet does not open to its leaf" });
+    await expect(source.read(wallet.ask)).rejects.toThrow(refused);
+    await expect(source.read(wallet.ask)).rejects.toThrow(refused);
+    const other = recordedNode();
+    other.logs = node.logs;
+    const stranger = sourceOver(other);
+    for (let read = 0; read < 2; read++) await stranger.read(toyWallet([]).ask);
+    expect(node.asked.map(({ url, body }) => [url, body.length])).toEqual(other.asked.map(({ url, body }) => [url, body.length]));
+
     node.logs = raw;
-    expect((await source.read(wallet.ask)).restored.opened).toEqual([leaf]);
+    const later = sourceOver(node, { openedRows: source.openedRows() });
+    expect((await later.read(wallet.ask)).restored.opened).toEqual([leaf]);
   }
   // A payment to another owner opens under its leaf: the payer wrote it, and the node served it right.
   const node = recordedNode();

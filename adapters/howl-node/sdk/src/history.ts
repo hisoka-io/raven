@@ -149,6 +149,16 @@ export class RavenHistorySource {
   }
 
   async #read<H, R extends Restored>(ask: Ask<H, R>, stop: AbortSignal): Promise<Served<H, R>> {
+    const { unopened, ...served } = await this.#serve(ask, stop);
+    // The list stays: only the row's owner is refused here, and a whole list asked for again would show the node who that is.
+    if (unopened) throw new HowlError("Protocol", "a row found for this wallet does not open to its leaf");
+    return served;
+  }
+
+  async #serve<H, R extends Restored>(
+    ask: Ask<H, R>,
+    stop: AbortSignal,
+  ): Promise<Served<H, R> & { readonly unopened: boolean }> {
     try {
       const list = await this.#listAt(ask.minBlock, stop);
       await this.#dropRowsOffList(list);
@@ -167,8 +177,7 @@ export class RavenHistorySource {
         const grew = list.notes.length > 0 && this.#readAt !== list.notes.length;
         if (wanted.size > 0 || grew) await this.#openRows([...wanted], list, stop);
         if (wanted.size > 0) continue;
-        if (unopened) throw new HowlError("Protocol", "a row of the node does not open to its leaf in the pool's tree");
-        return { history, restored, block: list.through };
+        return { history, restored, block: list.through, unopened };
       }
     } catch (e) {
       // What the node said may be what was wrong, so the next read asks for all of it again.

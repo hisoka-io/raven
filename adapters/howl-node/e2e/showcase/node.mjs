@@ -75,7 +75,7 @@ async function givingUp(chain, want) {
   let node = await startNode(NODE, chain);
 
   const fed = await startNode(FED_NODE, broken ? await withChangedNote(FED_BY, chain, run.status.notes.at(-1), otherWord) : chain);
-  await givesUp("a node fed another sealed word", { wallet: await fresh(), source: raven(url(FED_NODE)).source, want, reason: /a row of the node does not open to its leaf/, to: 15_000 });
+  await givesUp("a node fed another sealed word", { wallet: await fresh(), source: raven(url(FED_NODE)).source, want, reason: /a row found for this wallet does not open to its leaf/, to: 15_000 });
   await kill(fed);
 
   // A saved leaf of the list, then what the list says a note's sealed words hash to, changed on the way.

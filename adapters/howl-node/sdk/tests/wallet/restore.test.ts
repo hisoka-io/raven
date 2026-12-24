@@ -236,6 +236,38 @@ describe.skipIf(!existsSync(WALLETS))("a wallet restored through the node", () =
     expect(shown.memo).not.toEqual(withMemo!.note.memo);
   }, 300_000);
 
+  it("a note its payer sealed to other keys keeps a wallet off the node only until the wallet leaves it out", async () => {
+    const [CHAIN, ASSET] = [31337n, 0xa11cen + 31337n * (1n << 160n)];
+    const pool = await pools.SimulatedPool.create(CHAIN, 0xc0ffeen);
+    const [bob, carol] = await Promise.all((["bob", "carol"] as const).map(async (name) => pools.LiveWallet.of(await spending(SEEDS[name], 0n))));
+    const at = (w: any, d: bigint) => account.deriveAddress(w.gen, w.spending.recovery(pools.TEST_POOL), CHAIN, d);
+    await pool.deposit(bob, await at(bob, 0n), 0n, 500n, ASSET);
+    const [mine, hers] = [await at(bob, 1n), await at(carol, 1n)];
+    const funds = await pool.deposit(carol, await at(carol, 0n), 0n, 1_000n, ASSET);
+    await pool.transfer(carol, funds, { wallet: null, to: { ...mine, address: { ...mine.address, nkX: hers.address.nkX } } }, 1n, [0n, 0n]);
+
+    const raw: ChainLog[] = await writer.historyLogs(pool.history());
+    const on: Pool = { chainId: CHAIN, address: writer.POOL, keystore: pools.KEYSTORE, from: { pool: 2, keystore: 1 } };
+    const head = Math.max(...raw.map((l) => l.blockNumber));
+    const plain: Account = await state.restoreAccount(bob.spending, await read(raw, on, direct(raw), head));
+    expect(plain.heldApart.map((held) => held.reason)).toEqual(["DOES_NOT_OPEN"]);
+
+    const source = new RavenHistorySource(fakeOver(raw, on));
+    let known: readonly bigint[] = [];
+    const served = () =>
+      source.read({
+        minBlock: head,
+        build: (logs, toBlock) => read(raw, on, logs, toBlock),
+        restore: async (history) => {
+          const restored: Account = await state.restoreAccount(bob.spending, history);
+          return { ...restored, heldApart: restored.heldApart.filter((held) => !known.includes(held.leafIndex)) };
+        },
+      });
+    await expect(served()).rejects.toThrow("a row found for this wallet does not open to its leaf");
+    known = plain.heldApart.map((held) => held.leafIndex);
+    expect((await served()).restored.notes).toEqual(plain.notes);
+  });
+
   it("the full run of the contracts folds to the pool's own saved root, and a changed list does not", async () => {
     const raw = chainLogs(liveRun);
     const pool = poolOf(liveRun);

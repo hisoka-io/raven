@@ -21,7 +21,7 @@ fi
 # script, plant, and what each failure must say
 proofs=(
   "node|tag|FAIL +the accounts differ in notes, .*balance"
-  "node|row|FAIL +first sync is served by the node, not logs: a row of the node does not open to its leaf"
+  "node|row|FAIL +first sync is served by the node, not logs: a row found for this wallet does not open to its leaf"
   "node|healthy|FAIL +a node fed another sealed word: never gave up"
   "node|healthy|FAIL +one leaf of the list changed: never gave up"
   "node|healthy|FAIL +a private row with other words than the list names: never gave up"
@@ -31,7 +31,7 @@ proofs=(
   "node|healthy|FAIL +a node far behind the wallet's last transaction: never gave up"
   "node|healthy|FAIL +a node on a fork without the last path: never gave up"
   "browser|tag|FAIL +the accounts differ in notes, .*balance"
-  "browser|row|FAIL +served by the node, not logs: a row of the node does not open to its leaf"
+  "browser|row|FAIL +served by the node, not logs: a row found for this wallet does not open to its leaf"
   "browser|coep|FAIL +the page is cross-origin isolated"
   "browser|ownfetch|FAIL +served by the node, not logs: the node could not be reached"
 )

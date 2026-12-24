@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- `read` throws when a note of the wallet does not open to its leaf with the words the node served, so
-  the wallet reads plain logs.
+- `read` throws when a note found for the wallet does not open to its leaf with the words the node
+  served, so the wallet reads plain logs. A payer can seal a note that way too: a wallet has to leave
+  the notes its plain logs hold apart out of the `heldApart` it returns, or it stays on plain logs.
 
 ## 0.1.0-alpha.4
 

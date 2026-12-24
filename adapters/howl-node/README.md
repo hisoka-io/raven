@@ -7,7 +7,7 @@ and every contract the pool names, and answers from one state at a time:
   of each note. It is the same for everyone, and holds the sender records and nullifiers, so the device itself answers
   "is mine spent";
 - **private rows**: one 256-byte row per note with its sealed words, read by position through PIR. The
-  node answers without knowing which notes are the wallet's. A batch runs under a session key uploaded
+  node learns no index from a request. A batch runs under a session key uploaded
   once (`POST /howl/v1/session`) or carries the key in the request;
 - the **tag index** and the **tree**: six bytes per leaf in leaf order, the leaves of any 1,024-leaf
   block and the level-10 node of every full block.
@@ -17,11 +17,13 @@ state it was read from (leaf count, the chain block it reflects, the root at tha
 the pool's newest saved root covers). One answer is read from one state, and a note the list shows has
 its row in the same state.
 
-A wallet holds the leaves of the list to the pool's leaf count and saved root, and the sealed words of
-its own notes to their leaves. Tags, ephemeral keys, nullifiers, sender records and memos are as the
-node's endpoint gave them, so give the node an endpoint you trust; a wallet compares those with the
-chain when it syncs from plain logs. The client's README has the
-[whole table](sdk/README.md#what-is-checked).
+A wallet holds the number of notes to the pool's leaf count, the leaves up to the newest saved root to
+that root, and the sealed words of its own notes to their leaves. Newer leaves, tags, ephemeral keys,
+nullifiers, sender records and memos are as the node's endpoint gave them, so give the node an endpoint
+you trust. With a wrong nullifier or leaf a payment that landed can look expired, or a new one look
+paid: a wallet reads the plain logs before it says what became of a payment. A node that serves other
+rows than the chain's can also tell from a refused read that the changed row was the wallet's. The
+client's README has the [whole table](sdk/README.md#what-is-checked) and what an integrator has to do.
 
 Leaves come from the pool's `GenesisSeeded`, `NewNote`, `NewPrivateMemo` and `NoteCompleted` events and
 roots from `CheckpointSaved(root, leafCount)`; every saved root is checked against the node's own tree at
