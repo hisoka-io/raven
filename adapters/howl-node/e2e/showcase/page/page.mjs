@@ -1,4 +1,3 @@
-import "./globals.mjs";
 import { HowlClient } from "@hisoka/wallet-runtime/browser";
 import { openWallet, status, sync } from "../wallet.mjs";
 import { ravenHistory } from "./wiring.ts";

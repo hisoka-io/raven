@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { cleanUp, run, startChain, startNode, url, withChangedNote } from "./local.mjs";
-import { HERE, SHIMS } from "./packages.mjs";
+import { HERE } from "./packages.mjs";
 
 const { build } = await import("vite");
 const { chromium } = await import("playwright");
@@ -78,14 +78,6 @@ try {
     root: join(HERE, "page"),
     configFile: false,
     logLevel: "error",
-    resolve: {
-      alias: [
-        { find: "howl-browser-shims", replacement: SHIMS },
-        { find: /^util$/, replacement: join(SHIMS, "util.js") },
-        { find: /^tty$/, replacement: join(SHIMS, "tty.js") },
-        { find: /^buffer$/, replacement: join(HERE, "node_modules/buffer/index.js") },
-      ],
-    },
     build: { target: "esnext", outDir: dist, emptyOutDir: true },
   });
   const chain = await startChain(CHAIN, "full.json");

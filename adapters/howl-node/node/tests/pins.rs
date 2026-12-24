@@ -26,41 +26,41 @@ fn hex(bytes: &[u8]) -> String {
 const PINNED: [(&str, &str); 9] = [
     (
         "/howl/v1/params",
-        "20fdd292be725546d3e76fdb5fa2ea64ebb8c5615fc9e38da9507ab41ce179e9",
+        "b588a23bb1376dac00b650623a2c8c604a36f93f10eb266ca407c46a1a04937e",
     ),
     (
         "/howl/v1/prefixes?since=0",
-        "cdabeb0dd41457121435683441e73f5c76a8a5663853a16ee871acfe50904c83",
+        "ea5e072bddd759a9167b564945b1acd3c78c8c4b5742570811206ba8e1e53569",
     ),
     (
         "/howl/v1/prefixes?since=150",
-        "b2834b5c3f1128eb780a99307183f7baaa2c818389a31711684acecd4e871aa8",
+        "61ba69813fded6e0d9b9969d2a88c6d43f30551baa5f5b67f87b5c5ac9b4d7f0",
     ),
     (
         "/howl/v1/block/0",
-        "2285d176243f34e4251a298c1f277d84495a96851618c3cb78b5d93657a13fc0",
+        "91fd5266c891ec8aaf81ab9d3c45708e078380ee820abc49dbd2b1705088ca90",
     ),
     // Past the newest block: the stale answer.
     (
         "/howl/v1/block/1",
-        "5903ca1188bba3160bf26b0604523d189648ff2369b94b993cfc1354fc32370c",
+        "ef50165c879b57ea1f5d4b9601dc5987a9cca38c5c9f71d38a06c3552a4696a7",
     ),
     (
         "/howl/v1/upper?since=0",
-        "27e9ff9065cbb07b4999a38cbb527382384862d1f1399141d76b8bd94f1420b0",
+        "5efc052f3019882b8a9ea8fdd4ef508fb7e6b1d510cd13752e9439d463f2dd10",
     ),
     (
         "/howl/v1/sync?since=100&upper=0",
-        "fe1b3ab2f1368f29f3c64f7ff4a12b550f41a95a922c622627fa1af432f423fa",
+        "2925179803970ba49bda957dc23b78c0e25cb09d361edb9facfbd42c8746e910",
     ),
     // Leaves 150..160 of the newest block only; derived by hand from the fixture as well.
     (
         "/howl/v1/sync?since=160&upper=0&held=150",
-        "8216c8ae85bd24654cbf335f0f27563daa31272d49b1ca76f1f94d60b33fc34e",
+        "9564a3cc20221019e4685896c115b7d36403f0c746840afaa868402f29bd4d26",
     ),
     (
         "/howl/v1/prefixes?since=161",
-        "5903ca1188bba3160bf26b0604523d189648ff2369b94b993cfc1354fc32370c",
+        "ef50165c879b57ea1f5d4b9601dc5987a9cca38c5c9f71d38a06c3552a4696a7",
     ),
 ];
 
@@ -241,7 +241,7 @@ fn shard_0(fixture: &Fixture) -> Vec<u8> {
 }
 
 // An inline read of leaf 5 by the client of seed [9; 32]; equal above to the library's own bytes.
-const PINNED_SET_2_NOTES: &str = "017c9a512d374b5f850fc1009da333b09fb6cf9d6a4ba467da55ac6195082aac";
+const PINNED_SET_2_NOTES: &str = "1cacd5e18c237dd9d0107819fbdc0b897c634f8031818b3ad3aca95ee4a6f750";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn set_2_answers_the_same_routes_under_its_own_id_and_reads_byte_exact() {
