@@ -132,7 +132,9 @@ const { block } = await source.read({
     filled = (await logs.getLogs({ ...everything, toBlock })).map(plain);
     publicLogs ??= filled;
   },
-  restore: async () => ({ heldApart: wanted.map((leaf) => ({ leafIndex: BigInt(leaf), reason: "DOES_NOT_OPEN" })) }),
+  restore: async () => ({
+    heldApart: filled === publicLogs ? wanted.map((leaf) => ({ leafIndex: BigInt(leaf), reason: "DOES_NOT_OPEN" })) : [],
+  }),
 });
 source.close();
 

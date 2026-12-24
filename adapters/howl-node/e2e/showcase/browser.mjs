@@ -3,14 +3,14 @@
 // that proving needs, reads the chain and the node from other origins. Once with the page's own
 // fetch; once with a passed fetch, while the page's own throws for the node's origin.
 //
-// Needs what node.mjs needs. SHOWCASE_PLANT turns it red: `row` changes a sealed word under the node,
-// `coep` leaves the isolation headers out, `ownfetch` passes no fetch in the second run.
+// Needs what node.mjs needs. SHOWCASE_PLANT turns it red: `row` and `tag` as in node.mjs, `coep`
+// leaves the isolation headers out, `ownfetch` passes no fetch in the second run.
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { cleanUp, run, startChain, startNode, url, withChangedNote } from "./local.mjs";
+import { cleanUp, endpointUnder, run, startChain, startNode, url } from "./local.mjs";
 import { HERE } from "./packages.mjs";
 
 const { build } = await import("vite");
@@ -81,7 +81,7 @@ try {
     build: { target: "esnext", outDir: dist, emptyOutDir: true },
   });
   const chain = await startChain(CHAIN, "full.json");
-  await startNode(NODE, plant === "row" ? await withChangedNote(PROXY, chain, run.status.notes.at(-1).leafIndex) : chain);
+  await startNode(NODE, await endpointUnder(plant, PROXY, chain));
   await new Promise((listening) => site.listen(new URL(url(SITE)).port, "127.0.0.1", listening));
   browser = await chromium.launch({ headless: true });
   await compare(browser, "the page's own fetch", false);

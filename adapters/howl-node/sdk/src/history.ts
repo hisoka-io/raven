@@ -1,6 +1,6 @@
 import { HowlError, protocol } from "./errors.js";
 import { exchange, pause, within, type Answer, type Exchange, type HttpOptions } from "./http.js";
-import { append, decodePage, holds, logSource, noteAt, openRow, type ListedNote, type LogList, type LogSource, type OpenedRow } from "./list.js";
+import { append, decodePage, holds, logSource, noteAt, openRow, OWN_WORDS, type ListedNote, type LogList, type LogSource, type OpenedRow } from "./list.js";
 import type { HowlClientHandle, HowlWasm, HowlWebWasm } from "./wasm.js";
 
 const LOGS = "/howl/v1/logs";
@@ -156,13 +156,19 @@ export class RavenHistorySource {
         const history = await ask.build(logSource(list, this.#rows), list.through);
         const restored = await ask.restore(history);
         const wanted = new Set<number>();
+        let unopened = false;
         for (const { leafIndex, reason } of restored.heldApart) {
-          if (reason === "DOES_NOT_OPEN" && !this.#rows.has(Number(leafIndex))) wanted.add(Number(leafIndex));
+          const at = Number(leafIndex);
+          if (!this.#rows.has(at)) {
+            if (reason === "DOES_NOT_OPEN") wanted.add(at);
+          } else unopened ||= missesItsLeaf(reason, noteAt(list, at));
         }
         // Every wallet reads when the list grew, one it brought nothing to as well.
         const grew = list.notes.length > 0 && this.#readAt !== list.notes.length;
         if (wanted.size > 0 || grew) await this.#openRows([...wanted], list, stop);
-        if (wanted.size === 0) return { history, restored, block: list.through };
+        if (wanted.size > 0) continue;
+        if (unopened) throw new HowlError("Protocol", "a row of the node does not open to its leaf in the pool's tree");
+        return { history, restored, block: list.through };
       }
     } catch (e) {
       // What the node said may be what was wrong, so the next read asks for all of it again.
@@ -326,6 +332,15 @@ export class RavenHistorySource {
       }
     }
   }
+}
+
+/**
+ * Whether a note held apart with its words filled in holds other words than its leaf commits to. A payment that opens to
+ * another owner is the payer's doing: its leaf covers the owner. An own note is found by its words alone, and the key
+ * among them is outside its leaf.
+ */
+function missesItsLeaf(reason: string, note: ListedNote | undefined): boolean {
+  return reason === "DOES_NOT_OPEN" || (reason === "OWNER_NOT_THIS_ADDRESS" && note?.sealed === OWN_WORDS);
 }
 
 /** `wanted` and notes of the list picked at random, `MIN_ROWS` at least. */

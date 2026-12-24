@@ -93,6 +93,35 @@ it("reads a kept row again when it does not hold the words the list names", asyn
   expect(later.openedRows()).toEqual([one, two]);
 });
 
+it("refuses a row whose words open to no leaf of the tree, and reads it again from a node that has them", async () => {
+  const notes = raw.filter((l) => sealedWords(l, POOL) > 0);
+  const leafOf = (words: 5 | 7) => 1 + notes.findIndex((l) => sealedWords(l, POOL) === words);
+  // The node hashes the words it was fed, so its row and its list agree.
+  const fedOther = (leaf: number) =>
+    raw.map((l) => (l === notes[leaf - 1] ? { ...l, data: l.data.replace(/.$/, (c) => (c === "0" ? "1" : "0")) } : l));
+  const [own, payment] = [leafOf(5), leafOf(7)];
+  for (const [leaf, reason] of [
+    [own, "DOES_NOT_OPEN"],
+    [payment, "DOES_NOT_OPEN"],
+    [own, "OWNER_NOT_THIS_ADDRESS"],
+  ] as const) {
+    const node = recordedNode();
+    node.logs = fedOther(leaf);
+    const source = sourceOver(node);
+    const wallet = toyWallet([[leaf]], 0, reason);
+    await expect(source.read(wallet.ask)).rejects.toThrow(
+      expect.objectContaining({ kind: "Protocol", message: "a row of the node does not open to its leaf in the pool's tree" }),
+    );
+    node.logs = raw;
+    expect((await source.read(wallet.ask)).restored.opened).toEqual([leaf]);
+  }
+  // A payment to another owner opens under its leaf: the payer wrote it, and the node served it right.
+  const node = recordedNode();
+  node.logs = fedOther(payment);
+  const { restored } = await sourceOver(node).read(toyWallet([[payment]], 0, "OWNER_NOT_THIS_ADDRESS").ask);
+  expect(restored.heldApart[0]).toEqual({ leafIndex: BigInt(payment), reason: "OWNER_NOT_THIS_ADDRESS" });
+});
+
 it("reads a row again when the chain put another leaf in its place", async () => {
   const node = recordedNode();
   const source = sourceOver(node);

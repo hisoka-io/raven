@@ -20,9 +20,12 @@ const SEEDS = {
 const SPENDS = Number(process.env.SPENDS ?? 6);
 const LEAF_WRITTEN = "0x083eb72d";
 const SEEDED_FROM = "0xc2611ee0";
+/** Sealed words that make up a note; a payment's memo follows them. */
+const NOTE_WORDS = 5;
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-type Account = { heldApart: { leafIndex: bigint; reason: string }[]; notes: { leafIndex: bigint; origin: string }[]; sent: unknown[] };
+type Note = { leafIndex: bigint; origin: string; memo: readonly bigint[] | null };
+type Account = { heldApart: { leafIndex: bigint; reason: string }[]; notes: Note[]; sent: unknown[] };
 interface Pool {
   readonly chainId: bigint;
   readonly address: string;
@@ -194,13 +197,44 @@ describe.skipIf(!existsSync(WALLETS))("a wallet restored through the node", () =
 
     const raw: ChainLog[] = await writer.historyLogs(pool.history());
     const on: Pool = { chainId: CHAIN, address: writer.POOL, keystore: pools.KEYSTORE, from: { pool: 2, keystore: 1 } };
-    const origins = new Set<string>();
+    const ofOrigin = new Map<string, { note: Note; key: any }>();
+    let withMemo: { note: Note; key: any } | undefined;
     for (const name of ["alice", "bob", "carol"] as const) {
-      const want = await compare(`${name}, every kind`, fakeOver(raw, on), raw, on, live[name].spending);
-      want.notes.forEach((note) => origins.add(note.origin));
+      const key = live[name].spending;
+      const want = await compare(`${name}, every kind`, fakeOver(raw, on), raw, on, key);
+      for (const note of want.notes) {
+        ofOrigin.set(note.origin, { note, key });
+        if (note.memo !== null) withMemo = { note, key };
+      }
     }
-    expect([...origins].sort()).toEqual(["change", "completed", "deposit", "received", "settlement"]);
-  });
+    expect([...ofOrigin.keys()].sort()).toEqual(["change", "completed", "deposit", "received", "settlement"]);
+
+    // One sealed word changed under the node, so that its list and its row agree.
+    const altered = ({ note, key }: { note: Note; key: any }, word: number): Promise<{ restored: Account }> => {
+      const logs = raw.map((l) => {
+        const sealed = sealedWords(l, on.address);
+        if (sealed === 0 || BigInt(l.topics[1]!) !== note.leafIndex) return l;
+        const end = l.data.length - 64 * (sealed - word - 1);
+        return { ...l, data: l.data.slice(0, end - 1) + (l.data[end - 1] === "0" ? "1" : "0") + l.data.slice(end) };
+      });
+      const source = new RavenHistorySource(fakeOver(logs, on));
+      return source.read({
+        minBlock: 0,
+        build: (served, toBlock) => read(raw, on, served, toBlock),
+        restore: (history) => state.restoreAccount(key, history),
+      });
+    };
+    for (const [origin, owned] of ofOrigin) {
+      for (let word = 0; word < NOTE_WORDS; word++) {
+        await expect(altered(owned, word), `${origin}, word ${word}`).rejects.toThrow("does not open to its leaf");
+      }
+    }
+    // The leaf covers the note; the memo beside it is the event's alone.
+    const { restored } = await altered(withMemo!, NOTE_WORDS);
+    const shown = restored.notes.find((note) => note.leafIndex === withMemo!.note.leafIndex)!;
+    expect(shown).toEqual({ ...withMemo!.note, memo: shown.memo });
+    expect(shown.memo).not.toEqual(withMemo!.note.memo);
+  }, 300_000);
 
   it("the full run of the contracts folds to the pool's own saved root, and a changed list does not", async () => {
     const raw = chainLogs(liveRun);

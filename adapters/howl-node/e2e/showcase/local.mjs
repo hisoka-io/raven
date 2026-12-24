@@ -98,14 +98,27 @@ export async function altering(offset, target, alter) {
   return url(offset);
 }
 
-/** The endpoint `chain` with the last sealed word of the note at `leafIndex` changed: the list hides that word. */
-export const withChangedNote = (offset, chain, leafIndex) =>
+const flipped = (hex) => hex.slice(0, -1) + (hex.endsWith("0") ? "1" : "0");
+/** What a changed note's log says instead: another last sealed word, or another tag. */
+export const otherWord = ({ data }) => ({ data: flipped(data) });
+export const otherTag = ({ topics }) => ({ topics: [...topics.slice(0, 3), flipped(topics[3])] });
+
+/** The endpoint `chain` with the log of `note` put through `change`. */
+export const withChangedNote = (offset, chain, note, change) =>
   altering(offset, chain, (body) => {
     const answer = JSON.parse(body.toString());
     if (!Array.isArray(answer.result)) return body;
     for (const log of answer.result) {
       const isNote = log.address?.toLowerCase() === run.pool.toLowerCase() && log.topics.length > 2 && log.data.length > 2 + 64 * 5;
-      if (isNote && Number(log.topics[1]) === Number(leafIndex)) log.data = log.data.slice(0, -1) + (log.data.endsWith("0") ? "1" : "0");
+      if (isNote && Number(log.topics[1]) === Number(note.leafIndex)) Object.assign(log, change(log));
     }
     return JSON.stringify(answer);
   });
+
+/** The endpoint the node follows under `plant`: the chain's own, unless a note is changed on the way. */
+export async function endpointUnder(plant, offset, chain) {
+  const { notes } = run.status;
+  if (plant === "row") return withChangedNote(offset, chain, notes.at(-1), otherWord);
+  if (plant === "tag") return withChangedNote(offset, chain, notes.find((n) => n.origin === "received"), otherTag);
+  return chain;
+}

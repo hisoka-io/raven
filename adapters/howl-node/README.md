@@ -17,6 +17,12 @@ state it was read from (leaf count, the chain block it reflects, the root at tha
 the pool's newest saved root covers). One answer is read from one state, and a note the list shows has
 its row in the same state.
 
+A wallet holds the leaves of the list to the pool's leaf count and saved root, and the sealed words of
+its own notes to their leaves. Tags, ephemeral keys, nullifiers, sender records and memos are as the
+node's endpoint gave them, so give the node an endpoint you trust; a wallet compares those with the
+chain when it syncs from plain logs. The client's README has the
+[whole table](sdk/README.md#what-is-checked).
+
 Leaves come from the pool's `GenesisSeeded`, `NewNote`, `NewPrivateMemo` and `NoteCompleted` events and
 roots from `CheckpointSaved(root, leafCount)`; every saved root is checked against the node's own tree at
 that count. The layouts are in `wire/src/lib.rs` and `wire/src/list.rs`, pinned by

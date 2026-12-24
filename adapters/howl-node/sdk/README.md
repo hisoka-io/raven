@@ -74,6 +74,24 @@ under way and drops the key.
 Every private row must hold the words the list names for its note, by their hash, before it reaches the
 wallet; so must a row from `openedRows`.
 
+## What is checked
+
+| Of the node's answer | Checked against |
+|---|---|
+| the number of notes and their leaves | the pool's leaf count and saved root, by `build` through the wallet's own RPC |
+| the asset, value, owner and keys sealed for a note of the wallet | that note's leaf, by the restore |
+| tags, ephemeral keys, nullifiers, sender records and a payment's memo | a sync from plain logs |
+
+A row whose words are filled in and that the restore still holds apart, as `DOES_NOT_OPEN` or, for a
+note the wallet minted itself, as `OWNER_NOT_THIS_ADDRESS`, does not open to its leaf. `read` then
+throws, and the wallet's plain logs decide. When they hold the note apart as well, its payer sealed it
+that way: leave that leaf out of the `heldApart` that `restore` returns from then on, and the node
+serves the wallet again.
+
+The third row of the table is the node's own reading of the chain, as good as the endpoint the node
+follows. A wallet compares it with the chain by syncing from plain logs now and then, and before it
+tells a payer that a payment is missing.
+
 `build` gets a `ListSource`: a `LogSource` with the `blockHash` of the block the list ends at, for
 chain calls that name their block by hash, and those hashes as `seals`. Pass the newest block the
 wallet's own RPC knows as `minBlock` to hold the node to it.
@@ -88,7 +106,7 @@ wallet's own RPC knows as `minBlock` to hold the node to it.
 | `Busy` | the node asked for a longer wait than `busyMs` |
 | `Behind` | the node had not reached `minBlock` after `behindMs` |
 | `Refused` | the node refused the request; `status` holds its HTTP status |
-| `Protocol` | an answer that does not decode, or a row that does not match the list |
+| `Protocol` | an answer that does not decode, or a row that does not match the list or does not open to its leaf |
 | `Closed` | `close()` ended the read |
 
 ## Sizes on the wire

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `read` throws when a note of the wallet does not open to its leaf with the words the node served, so
+  the wallet reads plain logs.
+
 ## 0.1.0-alpha.4
 
 - One private read asks for at most 8 rows, or 4 with the key in the request, so each fits the 64 KiB

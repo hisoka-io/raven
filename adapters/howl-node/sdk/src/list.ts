@@ -29,7 +29,7 @@ const NO_SIGNATURE = 0xffff;
 const LEAF_TOPIC = 2;
 /** Words a payment seals; every other note seals five. */
 const PAYMENT_WORDS = 7;
-const OWN_WORDS = 5;
+export const OWN_WORDS = 5;
 const ROW_VERSION = 2;
 const ROW_KIND_PAYMENT = 1;
 const ROW_KINDS = 3;

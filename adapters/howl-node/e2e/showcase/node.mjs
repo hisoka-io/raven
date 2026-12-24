@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 // Howl's wallet client in Node on the kept local chain. Synced from plain logs and through a Raven
 // node, it must show one account, the one Howl's command line printed at the end of the run. Then the
-// node is stopped, silent, on a fork, altered, killed under the read, and behind: each time the client
-// must end on plain logs with that account, for that reason and in time.
+// node is fed another sealed word, altered, silent, killed under the read, stopped, behind, and on a
+// fork: each time the client must end on plain logs with that account, for that reason and in time.
 //
 // Needs WALLET, LOCAL_RUN and HOWL_NODE_BIN; ports from E2E_PORT (19070) up. SHOWCASE_PLANT turns it
-// red: `row` changes a sealed word under the node, `healthy` breaks no node in the second part.
+// red: `row` changes a sealed word under the node and `tag` the tag of a payment, `healthy` breaks no
+// node in the second part.
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { altering, cleanUp, kill, rpc, run, startChain, startNode, url, withChangedNote } from "./local.mjs";
+import { altering, cleanUp, endpointUnder, kill, otherWord, rpc, run, startChain, startNode, url, withChangedNote } from "./local.mjs";
 
 const { HowlClient } = await import("@hisoka/wallet-runtime/client");
 const { RavenHistorySource } = await import("@hisoka-io/raven-howl-client");
@@ -16,7 +17,7 @@ const wasm = await import("@hisoka-io/howl-client-wasm");
 const { describe, differences, numbers, openWallet, status, sync } = await import("./wallet.mjs");
 
 const plant = process.env.SHOWCASE_PLANT ?? "";
-const [CHAIN, OTHER_CHAIN, NODE, PROXY] = [0, 1, 2, 3];
+const [CHAIN, OTHER_CHAIN, NODE, PROXY, FED_NODE, FED_BY] = [0, 1, 2, 3, 4, 5];
 /** An account anvil holds that the run never used, so it has approved nothing. */
 const UNUSED_ACCOUNT = 9;
 const NEW_NOTE = "0xd84b08a4be26a82291e87d497b29af6fdfd40b83505e990925ad8fb78ee6760b";
@@ -35,8 +36,7 @@ function raven(nodeUrl, onExchange = () => undefined) {
 }
 
 async function sameAccount(chain) {
-  const endpoint = plant === "row" ? await withChangedNote(PROXY, chain, run.status.notes.at(-1).leafIndex) : chain;
-  const node = await startNode(NODE, endpoint);
+  const node = await startNode(NODE, await endpointUnder(plant, PROXY, chain));
   await sync(await openWallet(HowlClient, run, chain)); // so that neither pays for loading the code
   const [plain, through] = [await openWallet(HowlClient, run, chain), await openWallet(HowlClient, run, chain)];
   const { source, exchanges } = raven(url(NODE));
@@ -73,6 +73,10 @@ async function givingUp(chain, want) {
   const broken = plant !== "healthy";
   const fresh = () => openWallet(HowlClient, run, chain);
   let node = await startNode(NODE, chain);
+
+  const fed = await startNode(FED_NODE, broken ? await withChangedNote(FED_BY, chain, run.status.notes.at(-1), otherWord) : chain);
+  await givesUp("a node fed another sealed word", { wallet: await fresh(), source: raven(url(FED_NODE)).source, want, reason: /a row of the node does not open to its leaf/, to: 15_000 });
+  await kill(fed);
 
   // A saved leaf of the list, then what the list says a note's sealed words hash to, changed on the way.
   const leaf = Buffer.from(BigInt(JSON.parse(want.history).actions[4].outputs[0].leaf.slice(0, -1)).toString(16).padStart(64, "0"), "hex");
@@ -130,7 +134,7 @@ async function givingUp(chain, want) {
 try {
   const chain = await startChain(CHAIN, "full.json");
   const want = await sameAccount(chain);
-  if (plant !== "row") await givingUp(chain, want);
+  if (plant !== "row" && plant !== "tag") await givingUp(chain, want);
 } finally {
   await cleanUp();
 }

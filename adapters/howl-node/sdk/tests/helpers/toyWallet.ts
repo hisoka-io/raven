@@ -15,11 +15,16 @@ interface ToyRestore {
 export const NODE_URL = "http://node.example";
 export const POOL = recorded.pool;
 
+const sealedPart = (l: ChainLog): string => l.data.slice(-64 * sealedWords(l, POOL));
+const notesOf = (logs: readonly ChainLog[]): ChainLog[] => logs.filter((l) => sealedWords(l, POOL) > 0);
+const sealedAt = notesOf(chainLogs(recorded)).map(sealedPart);
+
 /**
  * A wallet that owns the leaves of `chain` and finds each only once it opened the one before, as
- * the change of a spend is found. A row opens when none of its words is missing.
+ * the change of a spend is found. A row opens to the words the recorded chain holds; one with other
+ * words than those is held for `altered`.
  */
-export function toyWallet(chain: readonly number[][], minBlock = 0) {
+export function toyWallet(chain: readonly number[][], minBlock = 0, altered = "DOES_NOT_OPEN") {
   const seen: Toy[] = [];
   return {
     seen,
@@ -35,16 +40,16 @@ export function toyWallet(chain: readonly number[][], minBlock = 0) {
         return { logs, block: toBlock };
       },
       async restore(history: Toy): Promise<ToyRestore> {
-        const notes = history.logs.filter((l) => sealedWords(l, POOL) > 0);
+        const words = notesOf(history.logs).map(sealedPart);
         const opened: number[] = [];
         for (const step of chain) {
-          const closed = step.filter((leaf) => /^0+$/.test(notes[leaf - 1]!.data.slice(-64 * sealedWords(notes[leaf - 1]!, POOL))));
+          const closed = step.filter((leaf) => words[leaf - 1] !== sealedAt[leaf - 1]);
           opened.push(...step.filter((leaf) => !closed.includes(leaf)));
           if (closed.length > 0) {
             return {
               opened,
               heldApart: [
-                ...closed.map((leaf) => ({ leafIndex: BigInt(leaf), reason: "DOES_NOT_OPEN" })),
+                ...closed.map((leaf) => ({ leafIndex: BigInt(leaf), reason: /^0+$/.test(words[leaf - 1]!) ? "DOES_NOT_OPEN" : altered })),
                 { leafIndex: 19n, reason: "PARTIAL_NOTE" },
               ],
             };

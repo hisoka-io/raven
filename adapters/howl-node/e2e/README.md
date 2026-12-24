@@ -25,10 +25,10 @@ DARKPOOL=$PWD/darkpool LOCAL_RUN=$PWD/out adapters/howl-node/e2e/check.sh all
 | `reader` | every topic the reader knows is the hash of an event the contracts declare, and the recorded histories decode to their notes |
 | `row` | every row of the recorded history, read privately, returns the sealed words byte for byte; an earlier row or table layout is refused |
 | `list` | the list equals the chain's logs, on the run's chain, on a fork that lacks its last path, back on the first chain and after a restart; a node fed by an endpoint that leaves a log out fails |
-| `wallet` | every account restored through the node equals the one restored from the raw logs |
+| `wallet` | every account restored through the node equals the one restored from the raw logs, and any other sealed word of a note is refused, for every kind of note |
 | `giveup` | a node that is stopped, slow, busy, behind or altered makes `read` throw in time |
 | `package` | the packages hold what they should, and load and read in Chromium |
-| `showcase` | the wallet client shows one account from plain logs and through the node, in Node and on a cross-origin isolated page in Chromium, and ends on plain logs with that account whenever the node cannot serve |
+| `showcase` | the wallet client shows one account from plain logs and through the node, in Node and on a cross-origin isolated page in Chromium, and ends on plain logs with that account whenever the node cannot serve or was fed another sealed word |
 | `live` | `LIVE_NODE` is ready and its list equals the logs of the pool at `LIVE_POOL`, with its keystore `LIVE_KEYSTORE`, from the block `LIVE_FROM` it was deployed in, read from `LIVE_RPC` |
 
 It needs node 20 to 22, pnpm, anvil and cast 1.3.2, jq, xxd, python3, wasm-pack, and what the pinned
